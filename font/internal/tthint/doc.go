@@ -1,0 +1,76 @@
+// Copyright (c) 2026 by Richard A. Wilkes. All rights reserved.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, version 2.0. If a copy of the MPL was not distributed with
+// this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// This Source Code Form is "Incompatible With Secondary Licenses", as
+// defined by the Mozilla Public License, version 2.0.
+
+// Package tthint executes the TrueType instructions a font carries, grid-fitting its glyph outlines to a pixel size.
+//
+// It is a port of the TrueType interpreter and glyph scaler in Skrifa (https://github.com/googlefonts/fontations,
+// skrifa/src/outline/glyf and skrifa/src/scaler, as of commit 7eec1e18), with both of its ClearType modes. Skrifa is
+// Copyright (c) 2019 Fontations Developers and is used under the MIT license, reproduced in LICENSE-skrifa-MIT beside
+// this file.
+//
+// Skrifa models FreeType's interpreter (version 40, the default), and on the fonts in testdata the tests hold this
+// package to FreeType's own output, coordinate for coordinate. The two are not the same program, though, and where they
+// differ this package follows Skrifa, so that it can keep following it. Most of the differences are in what happens to
+// fonts and programs that are wrong, and in how much of FreeType's glyph loader is reproduced:
+//
+//   - An instruction that fails ends its program, and the outline is used as far as the program got. FreeType more
+//     often skips the one instruction, or the one point, and carries on. Either way a shipped font with a slightly
+//     broken program still renders.
+//   - Popping an empty stack yields a zero for each missing operand alone, and the instructions that repeat under
+//     SLOOP run their full count on those zeros.
+//   - The font program runs at the size being prepared, and each glyph program of a composite starts from the state
+//     the control value program left, not from what an earlier component did to it.
+//   - Limits and repairs FreeType applies while loading are absent: the floor on function definitions, the cap on the
+//     twilight zone, the loop budget tied to the glyph count, the mending of an unordered loca table.
+//   - The vertical phantom points come from the OS/2 typographic metrics, and a scaled component offset is measured
+//     with an approximate vector length.
+//   - A few instructions differ on valid programs: MSIRP into the twilight zone sets the point's current position from
+//     the reference point where FreeType sets its original one, SDPVTL rotates the projection vector even when the two
+//     points coincide in the original outline, AA takes nothing off the stack, and ODD and EVEN test the integer bit
+//     alone, as FreeType itself now does (it masked the fraction in too, through 2.13.2).
+//
+// Instructions that move points horizontally are ignored ("backward compatibility" in the interpreter's terms), because
+// subpixel rendering resolves horizontal detail better than rounding to whole pixels does, so hinting changes where
+// rows of a glyph fall and leaves its widths and advances alone. The mode is left, and the instructions run in full,
+// for a font that needs them to draw correct contours at all (IsHintReliant), for a font whose control value program
+// turns the mode off (INSTCTRL selector 3, as fonts written for ClearType do), and for TargetMono.
+//
+// The ClearType mode is chosen per instance (NewInstance). ClearTypeClassic is FreeType's classic interpreter, which
+// the tests compare against, and ClearTypeEnhanced the DirectWrite-style one, the default of Skrifa's newer scaler;
+// which FreeType versions each matches is set out below. Under ClearTypeEnhanced a version 1 gasp table decides per
+// size whether the font is grid fit at all and whether GETINFO reports symmetric smoothing, and a font that turns
+// backward compatibility off, as fonts written for ClearType do, keeps its horizontal moves unrounded, approximating
+// ClearType's sixteen positions per pixel (nativeClearTypeX).
+//
+// Skrifa, and so this package, mixes FreeType versions, which matters for which output the modes match. Measured
+// against FreeType on 48 TrueType fonts of Windows at 9 to 20 ppem, grayscale and LCD, 1.45 million glyph loads in all:
+//
+//   - ClearTypeClassic is FreeType 2.13 (testdata's checksums come from 2.13.2) but for one rule from 2.15.0, the
+//     exception in movePoint for moves measured along a horizontal projection vector. Every difference found, in 516
+//     loads (480 of them in Comic Sans), was that rule. Combined with 2.13's arithmetic of moves, the rule also moves a
+//     point when the freedom vector is nearly perpendicular to the projection vector, which no FreeType version does
+//     (movePoint). It takes two more things from later versions that none of the 48 fonts exercise, as Skrifa does:
+//     with bit 1 of the instruction control flags set, glyph programs start from the default state, as from 2.14.0,
+//     where 2.13 starts them from the control value program's (glyphBackwardCompatibility); and FLIPPT, once IUP has
+//     run in both directions in backward compatibility mode, takes its operands off the stack, as from 2.14.0, where
+//     2.13 leaves them. Later versions also differ from 2.13 in ways Skrifa does not follow: from 2.13.3 control
+//     values are scaled at full precision, where 2.13 drops the scale's low six bits, which moves stems and heights
+//     wherever the scale has such bits, for fonts whose units per em are not a power of two and, at fractional sizes,
+//     for those that do not ask for whole ones; 2.14 rounds the horizontal offset of a component that asks to be
+//     rounded whenever backward compatibility is off, reworks the arithmetic of moves, has IP with rp1 out of range
+//     take its operands off the stack, and gives the stack more slack than 2.13 (which this package adopts, NewFont).
+//   - ClearTypeEnhanced is close to FreeType 2.15.0, which added native ClearType, and rounds component offsets as
+//     2.15.0 does. It lets the gasp table turn grid fitting off for any smooth target where FreeType does so for
+//     horizontal LCD alone; it lacks 2.15.0's arithmetic of moves, which leaves a point untouched when the freedom
+//     vector is nearly perpendicular to the projection vector (2.14 began it, for fewer vectors); and it scales
+//     control values and runs IP as 2.13 does. It differed from 2.15.0 in 49,007 loads.
+//
+// Variable fonts are not handled: a Font reports HasVariations and the caller is expected not to hint an instance
+// away from the default.
+package tthint

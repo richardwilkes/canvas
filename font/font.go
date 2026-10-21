@@ -17,10 +17,10 @@ import (
 	"github.com/richardwilkes/canvas/stroke"
 )
 
-// Hinting selects the requested hinting level. Every level is accepted and recorded, but none is honored: rendering
-// here is always unhinted with linear metrics, and no lane reads the recorded level. It therefore stays out of the
-// scaler rec, where it would only fragment strikes that render identically (the treatment SetEmbeddedBitmaps and
-// SetEmbolden get).
+// Hinting selects the requested hinting level. Only HintingFull is honored: it grid-fits glyphs with the typeface's
+// TrueType instructions (see hinting.go), vertically, and horizontally too for the fonts that ask for it. The other
+// levels, including the default HintingNormal, draw the
+// outlines as designed. Metrics are linear at every level.
 type Hinting uint8
 
 // Hinting values.
@@ -130,8 +130,8 @@ func (f *Font) setFlag(mask uint8, on bool) {
 	}
 }
 
-// SetForceAutoHinting sets whether auto-hinting is forced (recorded, never honored: there is no hinter here, so the
-// request stays out of the scaler rec).
+// SetForceAutoHinting sets whether auto-hinting is forced (recorded, never honored: there is no auto-hinter here, only
+// the TrueType interpreter HintingFull runs, so the request stays out of the scaler rec).
 func (f *Font) SetForceAutoHinting(on bool) { f.setFlag(flagForceAutoHinting, on) }
 
 // ForceAutoHinting reports whether auto-hinting is forced.
@@ -175,8 +175,7 @@ func (f *Font) SetBaselineSnap(on bool) { f.setFlag(flagBaselineSnap, on) }
 // BaselineSnap reports whether the baseline of horizontal text is snapped to whole pixels.
 func (f *Font) BaselineSnap() bool { return f.flags&flagBaselineSnap != 0 }
 
-// SetHinting sets the requested hinting level (recorded, never honored: the library is always unhinted with linear
-// metrics, so the level stays out of the scaler rec — see Hinting).
+// SetHinting sets the requested hinting level. Only HintingFull changes rendering; see Hinting.
 func (f *Font) SetHinting(h Hinting) { f.hinting = h }
 
 // Hinting returns the recorded hinting.

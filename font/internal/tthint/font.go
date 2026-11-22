@@ -46,6 +46,7 @@ type Font struct {
 	// scratch pools the memory of glyph loads (scratch), which the font's tables size.
 	scratch          sync.Pool
 	glyf, loca, hmtx []byte
+	hdmx             []byte
 	gasp             []byte
 	fpgm, prep       []byte
 	cvt              []int16
@@ -57,6 +58,7 @@ type Font struct {
 	maxInstrDefs     uint16
 	maxTwilight      uint16
 	maxInstructions  uint16
+	fixedPitch       bool // post says so
 	maxStorage       uint16
 	typoAscender     int16
 	typoDescender    int16
@@ -79,6 +81,7 @@ func NewFont(table func(tag string) []byte) (*Font, error) {
 		glyf: table("glyf"),
 		loca: table("loca"),
 		hmtx: table("hmtx"),
+		hdmx: table("hdmx"),
 		gasp: table("gasp"),
 		fpgm: table("fpgm"),
 		prep: table("prep"),
@@ -124,6 +127,9 @@ func NewFont(table func(tag string) []byte) (*Font, error) {
 			f.cvt[i] = int16(binary.BigEndian.Uint16(cvt[i*2:]))
 		}
 	}
+	if post := table("post"); len(post) >= 32 {
+		f.fixedPitch = binary.BigEndian.Uint32(post[12:]) != 0
+	}
 	f.hasVariations = len(table("gvar")) != 0
 	f.hasInstructions = f.maxInstructions != 0 || len(f.fpgm) != 0 || len(f.prep) != 0
 	f.hintReliant = isHintReliant(table)
@@ -165,6 +171,47 @@ func (f *Font) hMetrics(gid int) (advance, lsb int32) {
 		lsb = int32(int16(binary.BigEndian.Uint16(f.hmtx[off:])))
 	}
 	return advance, lsb
+}
+
+// hdmxSize returns the size whose hdmx record supplies advances for an instance, or -1 for none: the size rounded as
+// MPPEM reports it, and none for a font that post marks as fixed pitch, as every FreeType version chooses it. Skrifa's
+// newer scaler does the same; its HintingInstance, which ClearTypeClassic otherwise follows, takes the requested size
+// when that is a whole number of pixels, and fixed-pitch fonts too.
+func (f *Font) hdmxSize(roundedPPEM int) int {
+	if f.fixedPitch || roundedPPEM < 0 || roundedPPEM > 255 {
+		return -1
+	}
+	return roundedPPEM
+}
+
+// hdmxWidth returns the advance width in whole pixels that the hdmx table gives gid at a size, ok false if the size is
+// -1 or the table has no record for it. Records are found by a binary search on their size, as in Skrifa (read-fonts'
+// record_for_size), so they must be sorted, as the table requires.
+func (f *Font) hdmxWidth(ppem, gid int) (width int32, ok bool) {
+	h := f.hdmx
+	if len(h) < 8 || ppem < 0 || ppem > 255 || gid < 0 || gid >= f.numGlyphs {
+		return 0, false
+	}
+	size := uint8(ppem)
+	stride := uint64(binary.BigEndian.Uint32(h[4:]))
+	lo, hi := 0, int(binary.BigEndian.Uint16(h[2:]))
+	for lo < hi {
+		mid := (lo + hi) / 2
+		// Each record is its size, its largest width and one width per glyph, records stride bytes apart.
+		start := 8 + uint64(mid)*stride
+		if start+2+uint64(f.numGlyphs) > uint64(len(h)) {
+			return 0, false
+		}
+		switch record := h[start:]; {
+		case record[0] < size:
+			lo = mid + 1
+		case record[0] > size:
+			hi = mid
+		default:
+			return int32(record[2+gid]), true
+		}
+	}
+	return 0, false
 }
 
 // glyphData returns the bytes of a glyph's record in glyf: empty for a glyph with no outline, and ok false for one

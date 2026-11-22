@@ -697,7 +697,12 @@ func (c *Canvas) DrawPath(p *path.Path, paint *Paint) {
 		return
 	}
 
-	if dp, restore, ok := c.aboutToDraw(paint, &pathBounds); ok {
+	// An inverse fill covers everything outside the path, so it has no bounds to give an image filter's layer.
+	layerBounds := &pathBounds
+	if p.IsInverseFillType() {
+		layerBounds = nil
+	}
+	if dp, restore, ok := c.aboutToDraw(paint, layerBounds); ok {
 		c.topDevice().DrawPath(p, dp)
 		if restore != nil {
 			restore()

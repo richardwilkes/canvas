@@ -155,18 +155,15 @@ func TestMatchesFreeType(t *testing.T) {
 	}
 }
 
-// TestRefusals checks the errors a caller is expected to tell apart or act on: a font with no outlines to hint, a size
-// the font's own control value program turns hinting off at, and a size that is nothing or rounds to nothing.
+// TestRefusals checks the errors a caller is expected to tell apart or act on: a font with no outlines to hint, and a
+// size that is nothing or rounds to nothing.
 func TestRefusals(t *testing.T) {
 	if _, err := NewFont(func(string) []byte { return nil }); !errors.Is(err, ErrNoOutlines) {
 		t.Errorf("expected ErrNoOutlines, got %v", err)
 	}
 	font := testFont(t, "Roboto-Regular.ttf")
-	if _, err := font.NewInstance(7, TargetLCD, ClearTypeClassic); !errors.Is(err, ErrHintingDisabled) {
-		t.Errorf("expected Roboto to disable its instructions at 7 ppem, got %v", err)
-	}
 	for _, ppem := range []float32{0, 0.01, 0.4} {
-		if _, err := font.NewInstance(ppem, TargetLCD, ClearTypeClassic); err == nil || errors.Is(err, ErrHintingDisabled) {
+		if _, err := font.NewInstance(ppem, TargetLCD, ClearTypeClassic); err == nil {
 			t.Errorf("expected a size of %v to be refused as invalid, got %v", ppem, err)
 		}
 	}
@@ -560,5 +557,56 @@ func TestEmptyGlyphHasNoBounds(t *testing.T) {
 	var o Outline
 	if !in.Outline(2, &o) || len(o.Points) != 3 || o.Points[0] != (Point{}) {
 		t.Errorf("composite loaded as %v, want its triangle at the origin", o.Points)
+	}
+}
+
+// TestHdmxWidthReplacesTheHintedAdvance checks that the hdmx table's width for the size is the advance outside backward
+// compatibility, where the table has a record for the size, and is left alone otherwise. Both modes look the record
+// up by the rounded size, as FreeType does, and never for a fixed pitch font.
+func TestHdmxWidthReplacesTheHintedAdvance(t *testing.T) {
+	head := make([]byte, 54)
+	binary.BigEndian.PutUint16(head[18:], 1000)
+	binary.BigEndian.PutUint16(head[50:], 1)
+	maxp := make([]byte, 32)
+	binary.BigEndian.PutUint16(maxp[4:], 1)
+	hhea := make([]byte, 36)
+	binary.BigEndian.PutUint16(hhea[34:], 1)
+	glyph := testTriangle(nil)
+	glyph = append(glyph, make([]byte, -len(glyph)&3)...)
+	// Two records of 4 bytes, size and largest width then the one glyph's width, padded: 6 pixels at 9 ppem, 7 at 10.
+	hdmx := []byte{0, 0, 0, 2, 0, 0, 0, 4, 9, 6, 6, 0, 10, 7, 7, 0}
+	font, err := NewFont(lookup(map[string][]byte{
+		"head": head, "maxp": maxp, "hhea": hhea, "hmtx": {0x01, 0xF4, 0, 0}, "hdmx": hdmx,
+		"glyf": glyph, "loca": binary.BigEndian.AppendUint32(make([]byte, 4), uint32(len(glyph))),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ppem       float32
+		target     Target
+		mode       ClearType
+		fixedPitch bool
+		want       int32
+	}{
+		{10, TargetMono, ClearTypeClassic, false, 7 * 64},
+		{9, TargetMono, ClearTypeClassic, false, 6 * 64},
+		{11, TargetMono, ClearTypeClassic, false, round26(11 * 64 / 2)}, // no record
+		{9.75, TargetMono, ClearTypeClassic, false, 7 * 64},
+		{10, TargetLCD, ClearTypeClassic, false, 5 * 64}, // backward compatibility
+		{9.75, TargetMono, ClearTypeEnhanced, false, 7 * 64},
+		{10, TargetMono, ClearTypeEnhanced, true, 5 * 64},
+		{10, TargetMono, ClearTypeClassic, true, 5 * 64},
+	} {
+		font.fixedPitch = tc.fixedPitch
+		in, instanceErr := font.NewInstance(tc.ppem, tc.target, tc.mode)
+		if instanceErr != nil {
+			t.Fatal(instanceErr)
+		}
+		var o Outline
+		if !in.Outline(0, &o) || o.Advance != tc.want {
+			t.Errorf("ppem %v, target %v, mode %d, fixed pitch %v: advance %d, want %d", tc.ppem, tc.target, tc.mode,
+				tc.fixedPitch, o.Advance, tc.want)
+		}
 	}
 }

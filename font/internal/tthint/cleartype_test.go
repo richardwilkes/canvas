@@ -9,10 +9,7 @@
 
 package tthint
 
-import (
-	"errors"
-	"testing"
-)
+import "testing"
 
 // TestRasterPolicy checks the policy read from gasp: Roboto's version 1 table asks for neither grid fitting nor
 // symmetric smoothing through 8 ppem and for both above, DejaVu's version 0 table is ignored for DirectWrite's
@@ -49,20 +46,43 @@ func TestRasterPolicy(t *testing.T) {
 	}
 }
 
-// TestGaspTurnsGridFittingOff checks that under ClearTypeEnhanced a size the gasp table asks not to grid fit is not
-// hinted, and that ClearTypeClassic hints it anyway. Roboto's own program turns hinting off through 8 ppem, so its
-// table is made to cover sizes through 12.
-func TestGaspTurnsGridFittingOff(t *testing.T) {
+// TestFontTurnsHintingOff checks the sizes a font turns hinting off at, where glyphs load unhinted: Roboto's control
+// value program does so through 8 ppem, at the size the interpreter would have run at, rounded for a font that asks
+// for whole sizes; and under ClearTypeEnhanced its gasp table, here made to cover sizes through 12, at the requested
+// size. ClearTypeClassic hints wherever the program lets it.
+func TestFontTurnsHintingOff(t *testing.T) {
 	font := testFont(t, "Roboto-Regular.ttf")
 	font.gasp = []byte{0, 1, 0, 2, 0, 12, 0, 2, 0xFF, 0xFF, 0, 15}
-	if _, err := font.NewInstance(10, TargetLCD, ClearTypeEnhanced); !errors.Is(err, ErrHintingDisabled) {
-		t.Errorf("enhanced at 10 ppem: got %v, want %v", err, ErrHintingDisabled)
-	}
-	if _, err := font.NewInstance(10, TargetLCD, ClearTypeClassic); err != nil {
-		t.Errorf("classic at 10 ppem: %v", err)
-	}
-	if _, err := font.NewInstance(13, TargetLCD, ClearTypeEnhanced); err != nil {
-		t.Errorf("enhanced at 13 ppem: %v", err)
+	const gid = 36 // 'A'
+	advance, _ := font.hMetrics(gid)
+	for _, tc := range []struct {
+		ppem   float32
+		mode   ClearType
+		hinted bool
+		scaled float32 // the size the advance is scaled to when unhinted
+	}{
+		{7.4, ClearTypeClassic, false, 7},
+		{7.4, ClearTypeEnhanced, false, 7},
+		{10.4, ClearTypeClassic, true, 0},
+		{10.4, ClearTypeEnhanced, false, 10.4},
+		{13, ClearTypeEnhanced, true, 0},
+	} {
+		in, err := font.NewInstance(tc.ppem, TargetLCD, tc.mode)
+		if err != nil {
+			t.Fatalf("%v ppem, mode %d: %v", tc.ppem, tc.mode, err)
+		}
+		if in.IsHinted() != tc.hinted {
+			t.Errorf("%v ppem, mode %d: hinted %v, want %v", tc.ppem, tc.mode, in.IsHinted(), tc.hinted)
+			continue
+		}
+		var o Outline
+		if !in.Outline(gid, &o) || len(o.Points) == 0 {
+			t.Fatalf("%v ppem, mode %d: 'A' did not load", tc.ppem, tc.mode)
+		}
+		if want := mulFixed(advance, divFixed(int32(tc.scaled*64), int32(font.unitsPerEm))); !tc.hinted &&
+			o.Advance != want {
+			t.Errorf("%v ppem, mode %d: unhinted advance %d, want %d", tc.ppem, tc.mode, o.Advance, want)
+		}
 	}
 }
 

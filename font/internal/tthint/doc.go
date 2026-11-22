@@ -67,6 +67,16 @@
 //     vector is nearly perpendicular to the projection vector (2.14 began it, for fewer vectors); and it scales
 //     control values and runs IP as 2.13 does. It differed from 2.15.0 in 49,007 loads.
 //
+// Skrifa's preserve_linear_metrics option is not ported. It forces backward compatibility on, so that hinting leaves
+// glyphs as they are horizontally, unless the font is hint-reliant. Here linear metrics are only the caller's choice of
+// advance, and the instructions run as the font asks whatever the caller lays text out with. Neither renderer this
+// package imitates ties the two: FreeType decides backward compatibility from the font alone (its control value program
+// and whether it is hint-reliant), and its linear advance changes only what it reports; DirectWrite has nothing that
+// connects how text is measured to how instructions run. Skia does not set the option either: its Fontations backend
+// passes no such flag to Skrifa and applies linear metrics to the advance alone. Forcing the mode would discard the
+// horizontal moves of the fonts that turn it off, which rely on them, and draw shapes neither renderer draws, for what
+// is only a layout setting.
+//
 // Some things here are not Skrifa's. These are things Skrifa does differently from every FreeType version for valid
 // fonts, and they follow FreeType until Skrifa does, because what this package imitates is Skia's FreeType backend,
 // which draws the text of the platforms it stands in for, rather than Skrifa itself:
@@ -85,6 +95,8 @@
 //     compatibility mode it leaves, are seen by the programs that run after it for the same glyph, a composite's
 //     other components and its own, as FreeType keeps one copy of each for a glyph load. ttfautohint's composites
 //     depend on it. Skrifa starts every program from the control value program's state (Instance.hint).
+//   - The hdmx record is the one for the rounded size, and none is used for a fixed-pitch font, in both modes.
+//     Skrifa's HintingInstance takes the requested size when it is whole, and fixed-pitch fonts too (hdmxSize).
 //   - A composite's own instructions are read when its last component says it has them. read-fonts reads them when
 //     any component does (parseCompositeGlyph).
 //   - A composite whose components have no points, a space built from another, runs no program of its own and keeps

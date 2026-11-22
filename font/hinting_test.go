@@ -10,22 +10,37 @@
 package font
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"testing"
 	"weak"
 
+	"github.com/go-text/typesetting/font/opentype"
+
+	"github.com/richardwilkes/canvas/colorcore"
 	"github.com/richardwilkes/canvas/font/internal/tthint"
 	"github.com/richardwilkes/canvas/geom"
 	"github.com/richardwilkes/canvas/path"
+	"github.com/richardwilkes/canvas/stroke"
 )
 
-// hintedTestGlyph returns the mask of 'H' from the test font at 16 pixels under the given hinting level and matrix.
+// hintedTestGlyph returns the mask of 'H' from the test font at 16 pixels under the given hinting level and matrix,
+// with linear metrics.
 func hintedTestGlyph(t *testing.T, cache *StrikeCache, level Hinting, matrix *geom.Matrix, skewX float32) *Glyph {
+	t.Helper()
+	return hintedTestGlyphWithMetrics(t, cache, level, matrix, skewX, true)
+}
+
+// hintedTestGlyphWithMetrics is hintedTestGlyph with the choice of linear metrics.
+func hintedTestGlyphWithMetrics(t *testing.T, cache *StrikeCache, level Hinting, matrix *geom.Matrix, skewX float32,
+	linear bool,
+) *Glyph {
 	t.Helper()
 	f := loadMigratedTestFont(t, 16)
 	f.SetHinting(level)
 	f.SetSkewX(skewX)
+	f.SetLinearMetrics(linear)
 	gid := f.Typeface().UnicharToGlyph('H')
 	if gid == 0 {
 		t.Fatal("test font does not map 'H'")
@@ -51,7 +66,8 @@ func rowInk(g *Glyph) []int {
 	return rows
 }
 
-// TestFullHinting checks that hinting puts the cap height of an 'H' on a row boundary without changing its advance, and
+// TestFullHinting checks that hinting puts the cap height of an 'H' on a row boundary, without changing its advance
+// when metrics are linear, and
 // that a rotated or slanted strike is left unhinted.
 func TestFullHinting(t *testing.T) {
 	cache := NewStrikeCache()
@@ -193,9 +209,9 @@ func TestAppendQuadraticContour(t *testing.T) {
 	}
 }
 
-// TestHintedStrikeKeyFollowsWhatIsHinted checks that asking for hinting marks a strike only where it will be hinted:
-// a rotated strike, or a size the font turns its instructions off at, draws the same masks either way and must not be
-// kept twice.
+// TestHintedStrikeKeyFollowsWhatIsHinted checks that asking for hinting marks a strike only where it changes what is
+// drawn: a rotated strike draws the same masks either way and must not be kept twice. A size the font turns its
+// instructions off at is marked, since its glyphs then come unhinted from the interpreter with rounded advances.
 func TestHintedStrikeKeyFollowsWhatIsHinted(t *testing.T) {
 	identity := geom.IdentityMatrix()
 	rotated := geom.RotateDegMatrix(30)
@@ -207,7 +223,7 @@ func TestHintedStrikeKeyFollowsWhatIsHinted(t *testing.T) {
 	}{
 		{name: "upright", matrix: &identity, size: 16, hinted: true},
 		{name: "rotated", matrix: &rotated, size: 16},
-		{name: "a size the font does not hint at", matrix: &identity, size: 7},
+		{name: "a size the font does not hint at", matrix: &identity, size: 7, hinted: true},
 	} {
 		f := loadMigratedTestFont(t, c.size)
 		plain, _ := MakeRecAndEffects(f, nil, c.matrix, nil)
@@ -220,6 +236,318 @@ func TestHintedStrikeKeyFollowsWhatIsHinted(t *testing.T) {
 			t.Errorf("%s: asking for hinting changed the strike key of a strike it does not change", c.name)
 		}
 	}
+}
+
+// TestMeasuredBoundsCoverHintedInk checks that the bounds a caller measures hold what is drawn: with HintingFull the
+// mask comes from the hinted outline, whose edges hinting has moved off the design extents, and a stroke is drawn
+// around that outline too.
+func TestMeasuredBoundsCoverHintedInk(t *testing.T) {
+	t.Run("fill", func(t *testing.T) { testMeasuredBoundsCoverHintedInk(t, nil, nil) })
+	t.Run("stroke", func(t *testing.T) {
+		testMeasuredBoundsCoverHintedInk(t,
+			&ScalerPaint{Style: stroke.PaintStyleStroke, Width: 1, MiterLimit: 4, Color: colorcore.Black},
+			&stroke.PaintSpec{Style: stroke.PaintStyleStroke, Width: 1, MiterLimit: 4})
+	})
+}
+
+func testMeasuredBoundsCoverHintedInk(t *testing.T, paint *ScalerPaint, spec *stroke.PaintSpec) {
+	cache := NewStrikeCache()
+	identity := geom.IdentityMatrix()
+	for _, size := range []float32{9, 11, 12.5, 16} {
+		f := loadMigratedTestFont(t, size)
+		f.SetHinting(HintingFull)
+		rec, effects := MakeRecAndEffects(f, paint, &identity, nil)
+		if rec.Flags&recFlagHinted == 0 {
+			t.Fatalf("size %v: the test font is not hinted", size)
+		}
+		strike := cache.FindOrCreateStrike(&StrikeSpec{Typeface: f.Typeface(), Rec: rec, Effects: effects})
+		unhinted := loadMigratedTestFont(t, size)
+		checked, moved := 0, 0
+		for gid := range uint16(f.Typeface().nGlyphs) {
+			g := strike.PrepareImage(PackGlyphID(gid))
+			if g == nil || g.IsEmpty() {
+				continue
+			}
+			var measured, design [1]geom.Rect
+			GlyphBoundsWithPaint(f, []uint16{gid}, spec, measured[:])
+			GlyphBoundsWithPaint(unhinted, []uint16{gid}, spec, design[:])
+			ink := geom.RectLTRB(float32(g.Left), float32(g.Top), float32(g.Left+g.Width), float32(g.Top+g.Height))
+			if b := measured[0]; ink.Left < b.Left || ink.Top < b.Top || ink.Right > b.Right || ink.Bottom > b.Bottom {
+				t.Errorf("size %v, glyph %d: mask %v outside the measured bounds %v", size, gid, ink, b)
+			}
+			if measured[0] != design[0] {
+				moved++
+			}
+			checked++
+		}
+		if checked < 100 || moved == 0 {
+			t.Errorf("size %v: %d glyphs checked, %d with bounds hinting moved", size, checked, moved)
+		}
+	}
+}
+
+// TestHintedAdvances checks the advances of hinted glyphs without linear metrics, the default: each is a whole number
+// of pixels, the one the hinter reports for the size the glyphs were fitted to, and measuring reports what is drawn.
+// With linear metrics, or without hinting, the advance is the design one at the requested size.
+func TestHintedAdvances(t *testing.T) {
+	cache := NewStrikeCache()
+	identity := geom.IdentityMatrix()
+	// The test font asks for whole sizes, so at 12.5 its glyphs are fitted for 13.
+	const size, fitted = 12.5, 13
+	f := loadMigratedTestFont(t, size)
+	tf := f.Typeface()
+	gids := []uint16{tf.UnicharToGlyph('H'), tf.UnicharToGlyph('i'), tf.UnicharToGlyph('m'), tf.UnicharToGlyph(' ')}
+	design := func(gid uint16, ppem float32) float32 {
+		return tf.faceHAdvance(opentype.GID(gid)) / float32(tf.upem) * ppem
+	}
+	drawn := func(gid uint16) float32 {
+		rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
+		strike := cache.FindOrCreateStrike(&StrikeSpec{Typeface: tf, Rec: rec, Effects: effects})
+		return strike.Metrics([]uint16{gid}, nil)[0].AdvanceX
+	}
+	measured := func(gid uint16) float32 {
+		var width [1]float32
+		f.GlyphWidths([]uint16{gid}, width[:])
+		// Text is laid out for drawing with the advance it is measured with.
+		var positions [2]geom.Point
+		DrawTextPositions(f, []uint16{gid, gid}, geom.Point{}, positions[:])
+		if positions[1].X != width[0] {
+			t.Errorf("glyph %d: positioned for drawing with an advance of %v, measured as %v", gid, positions[1].X, width[0])
+		}
+		return width[0]
+	}
+	for _, gid := range gids {
+		f.SetHinting(HintingFull)
+		f.SetLinearMetrics(false)
+		want := float32(math.Round(float64(design(gid, fitted))))
+		if got := drawn(gid); got != want {
+			t.Errorf("glyph %d: hinted advance %v, want %v", gid, got, want)
+		}
+		if got := measured(gid); got != want {
+			t.Errorf("glyph %d: measured hinted advance %v, want %v", gid, got, want)
+		}
+		linear := design(gid, size)
+		f.SetLinearMetrics(true)
+		if got := drawn(gid); got != linear {
+			t.Errorf("glyph %d: advance with linear metrics %v, want %v", gid, got, linear)
+		}
+		if got := measured(gid); got != linear {
+			t.Errorf("glyph %d: measured advance with linear metrics %v, want %v", gid, got, linear)
+		}
+		f.SetHinting(HintingNormal)
+		f.SetLinearMetrics(false)
+		if got := drawn(gid); got != linear {
+			t.Errorf("glyph %d: unhinted advance %v, want %v", gid, got, linear)
+		}
+	}
+	// At a size the font turns hinting off at, the advances are still rounded, as FreeType rounds them, and measured as
+	// they are drawn. Roboto's program does so through 8 pixels, here at 7, the size it asks to be rounded to.
+	off := loadMigratedTestFont(t, 7.4)
+	off.SetHinting(HintingFull)
+	offRec, offEffects := MakeRecAndEffects(off, nil, &identity, nil)
+	offStrike := cache.FindOrCreateStrike(&StrikeSpec{Typeface: tf, Rec: offRec, Effects: offEffects})
+	for _, gid := range gids {
+		want := float32(math.Round(float64(design(gid, 7))))
+		var width [1]float32
+		off.GlyphWidths([]uint16{gid}, width[:])
+		if got := offStrike.Metrics([]uint16{gid}, nil)[0].AdvanceX; got != want || width[0] != want {
+			t.Errorf("glyph %d where hinting is off: drawn %v, measured %v, want %v", gid, got, width[0], want)
+		}
+	}
+	// Text too large for the glyph cache is drawn as unhinted paths, and is laid out as it is measured: linear.
+	big := loadMigratedTestFont(t, 300)
+	big.SetHinting(HintingFull)
+	var positions [2]geom.Point
+	DrawTextPositions(big, gids[:2], geom.Point{}, positions[:])
+	if want := big.MeasureText([]byte("H"), TextEncodingUTF8, nil, nil); positions[1].X != want {
+		t.Errorf("at 300px 'H' is laid out %v wide and measured %v", positions[1].X, want)
+	}
+}
+
+// TestHintedAdvanceRoundingToNothing checks that a hinted advance under half a pixel is used, as nothing, as FreeType
+// reports it, rather than giving way to the linear one.
+func TestHintedAdvanceRoundingToNothing(t *testing.T) {
+	if advance, ok := (hintedBox{advance: 27, loaded: true}).hintedAdvance(); !ok || advance != 0 {
+		t.Errorf("an advance of 27/64 pixel gave %v (%v), want 0", advance, ok)
+	}
+	if _, ok := (hintedBox{}).hintedAdvance(); ok {
+		t.Error("a glyph the font describes wrongly has a hinted advance")
+	}
+}
+
+// TestHintedInkWithoutLCDSize checks that subpixel text whose font cannot be prepared for LCD at its size is still
+// bounded by its glyphs hinted for grayscale, as drawing hints them where LCD is refused.
+func TestHintedInkWithoutLCDSize(t *testing.T) {
+	const size = 16
+	f := loadMigratedTestFont(t, size)
+	f.SetHinting(HintingFull)
+	f.SetEdging(EdgingSubpixelAntiAlias)
+	tf := f.Typeface()
+	if tf.hintFont() == nil {
+		t.Fatal("the test font is not hinted")
+	}
+	// What a control value program that fails for LCD alone leaves.
+	tf.hinting.mu.Lock()
+	tf.hinting.sizes.put(hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetLCD}, nil, maxHintInstances)
+	tf.hinting.mu.Unlock()
+	gid := tf.UnicharToGlyph('H')
+	want := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect().Offset(3, 4)
+	if ink := HintedInkBounds(f, []uint16{gid}, []geom.Point{{X: 3, Y: 4}}); ink != want || ink.IsEmpty() {
+		t.Errorf("ink %v, want the glyph's box hinted for grayscale, %v", ink, want)
+	}
+}
+
+// targetTestTypeface returns testdata's hinted.ttf, whose 'A' is hinted to control value 0 and whose 'B' is so only for
+// grayscale, with prep as its control value program.
+func targetTestTypeface(t *testing.T, prep []byte) *Typeface {
+	t.Helper()
+	data := readTestFont(t, "hinted.ttf")
+	if prep != nil {
+		data = sfntWithTables(t, data, map[string][]byte{"prep": prep})
+	}
+	tf, err := NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tf.hintFont() == nil {
+		t.Fatal("the test font is not hinted")
+	}
+	return tf
+}
+
+// targetTestFont returns a subpixel font of tf at size, hinted.
+func targetTestFont(tf *Typeface, size float32) *Font {
+	f := NewFont(tf, size, 1, 0)
+	f.SetHinting(HintingFull)
+	f.SetEdging(EdgingSubpixelAntiAlias)
+	return f
+}
+
+// preparedFor reports whether the typeface's cache holds a size prepared for target.
+func preparedFor(tf *Typeface, size float32, target tthint.Target) bool {
+	key := hintKey{ppemBits: math.Float32bits(size), target: target}
+	tf.hinting.mu.Lock()
+	defer tf.hinting.mu.Unlock()
+	_, current := tf.hinting.sizes.current[key]
+	_, previous := tf.hinting.sizes.previous[key]
+	return current || previous
+}
+
+// containsRect reports whether outer holds inner.
+func containsRect(outer, inner geom.Rect) bool {
+	return inner.Left >= outer.Left && inner.Top >= outer.Top && inner.Right <= outer.Right && inner.Bottom <= outer.Bottom
+}
+
+// TestHintedInkForOtherTargets checks that the ink of subpixel text covers its glyphs hinted for vertical LCD and for
+// grayscale, where they ask about the target, and that sizes for those targets are prepared only for glyphs that ask,
+// once per glyph.
+func TestHintedInkForOtherTargets(t *testing.T) {
+	const size = 20
+	at := []geom.Point{{X: 3, Y: 4}}
+	t.Run("vertical", func(t *testing.T) {
+		// PUSHW 256; GETINFO; IF; PUSHW 0 1500; WCVTF; EIF: control value 0 moves from 900 units up to 1500 for
+		// vertical LCD alone.
+		tf := targetTestTypeface(t, []byte{0xB8, 0x01, 0x00, 0x88, 0x58, 0xB9, 0, 0, 0x05, 0xDC, 0x70, 0x59})
+		f := targetTestFont(tf, size)
+		gid := tf.UnicharToGlyph('A')
+		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect().Offset(3, 4)
+		vertical := tf.hintedSize(size, tthint.TargetVerticalLCD).measuredBox(gid).rect().Offset(3, 4)
+		if vertical.Top >= lcd.Top {
+			t.Fatalf("hinted for vertical LCD %v, for LCD %v: nothing is tested", vertical, lcd)
+		}
+		if ink := HintedInkBounds(f, []uint16{gid}, at); !containsRect(ink, vertical) || !containsRect(ink, lcd) {
+			t.Errorf("ink %v, want it to hold %v for LCD and %v for vertical LCD", ink, lcd, vertical)
+		}
+	})
+	t.Run("grayscale fails", func(t *testing.T) {
+		// PUSHW 4096; GETINFO; IF; PUSHB 7; CALL; EIF; PUSHB 0 100; WCVTF: setup fails for grayscale, calling a function
+		// nobody defined, and control value 0 moves down to 100 units, below the top of 'A', for the other targets.
+		tf := targetTestTypeface(t, []byte{0xB8, 0x10, 0x00, 0x88, 0x58, 0xB0, 7, 0x2B, 0x59, 0xB1, 0, 100, 0x70})
+		f := targetTestFont(tf, size)
+		gid := tf.UnicharToGlyph('A')
+		if tf.hintedSize(size, tthint.TargetNormal) != nil || tf.hintedSize(size, tthint.TargetLCD) == nil {
+			t.Fatal("the font does not fail for grayscale alone")
+		}
+		st, _ := makeCanonicalized(f, nil)
+		unhinted := st.designBounds(gid).Offset(3, 4)
+		if ink := HintedInkBounds(f, []uint16{gid}, at); !containsRect(ink, unhinted) {
+			t.Errorf("ink %v, want it to hold the unhinted glyph %v, as drawn for grayscale", ink, unhinted)
+		}
+	})
+	t.Run("only where asked", func(t *testing.T) {
+		tf := targetTestTypeface(t, nil)
+		f := targetTestFont(tf, size)
+		a, b := tf.UnicharToGlyph('A'), tf.UnicharToGlyph('B')
+		HintedInkBounds(f, []uint16{a}, at)
+		if preparedFor(tf, size, tthint.TargetNormal) || preparedFor(tf, size, tthint.TargetVerticalLCD) {
+			t.Error("another target was prepared for a glyph that asks about none")
+		}
+		ink := HintedInkBounds(f, []uint16{b}, at)
+		if !preparedFor(tf, size, tthint.TargetNormal) || preparedFor(tf, size, tthint.TargetVerticalLCD) {
+			t.Error("a glyph that asks about grayscale did not prepare grayscale alone")
+		}
+		if gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(b).rect().Offset(3, 4); !containsRect(ink, gray) {
+			t.Errorf("ink %v, want it to hold %v for grayscale", ink, gray)
+		}
+		tf.hinting.mu.Lock()
+		delete(tf.hinting.sizes.current, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
+		delete(tf.hinting.sizes.previous, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
+		tf.hinting.mu.Unlock()
+		if again := HintedInkBounds(f, []uint16{b}, at); again != ink || preparedFor(tf, size, tthint.TargetNormal) {
+			t.Errorf("measuring again gave %v (want %v) and prepared grayscale again: %v", again, ink,
+				preparedFor(tf, size, tthint.TargetNormal))
+		}
+	})
+}
+
+// TestGlyphBoundsHoldGrayscale checks that the measured bounds of a glyph of subpixel text, filled or stroked, hold it
+// hinted for grayscale too, where it asks about the target, as drawing hints it wherever LCD is refused, and that they
+// leave vertical LCD unprepared.
+func TestGlyphBoundsHoldGrayscale(t *testing.T) {
+	const size = 20
+	t.Run("grayscale", func(t *testing.T) {
+		tf := targetTestTypeface(t, nil)
+		f := targetTestFont(tf, size)
+		gid := tf.UnicharToGlyph('B')
+		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect()
+		gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect()
+		if containsRect(lcd, gray) {
+			t.Fatalf("hinted for grayscale %v, for LCD %v: nothing is tested", gray, lcd)
+		}
+		paint := &stroke.PaintSpec{Style: stroke.PaintStyleStroke, Width: 1, MiterLimit: 4}
+		// The same glyph stroked as grayscale text measures it, hinted for grayscale alone.
+		grayscale := targetTestFont(tf, size)
+		grayscale.SetEdging(EdgingAntiAlias)
+		text := []byte{byte(gid), byte(gid >> 8)}
+		var stroked geom.Rect
+		grayscale.MeasureText(text, TextEncodingGlyphID, &stroked, paint)
+		var bounds, withPaint [1]geom.Rect
+		f.GlyphBounds([]uint16{gid}, bounds[:])
+		GlyphBoundsWithPaint(f, []uint16{gid}, paint, withPaint[:])
+		var measured, measuredStroked geom.Rect
+		f.MeasureText(text, TextEncodingGlyphID, &measured, nil)
+		f.MeasureText(text, TextEncodingGlyphID, &measuredStroked, paint)
+		for name, r := range map[string]geom.Rect{"GlyphBounds": bounds[0], "MeasureText": measured} {
+			if !containsRect(r, gray) || !containsRect(r, lcd) {
+				t.Errorf("%s gave %v, want it to hold %v for LCD and %v for grayscale", name, r, lcd, gray)
+			}
+		}
+		for name, r := range map[string]geom.Rect{"GlyphBoundsWithPaint": withPaint[0], "stroked MeasureText": measuredStroked} {
+			if !containsRect(r, stroked) {
+				t.Errorf("%s gave %v, want it to hold %v, stroked as hinted for grayscale", name, r, stroked)
+			}
+		}
+	})
+	t.Run("not vertical", func(t *testing.T) {
+		// The vertical subtest of TestHintedInkForOtherTargets: control value 0 moves for vertical LCD alone.
+		tf := targetTestTypeface(t, []byte{0xB8, 0x01, 0x00, 0x88, 0x58, 0xB9, 0, 0, 0x05, 0xDC, 0x70, 0x59})
+		f := targetTestFont(tf, size)
+		var bounds [1]geom.Rect
+		f.GlyphBounds([]uint16{tf.UnicharToGlyph('A')}, bounds[:])
+		if preparedFor(tf, size, tthint.TargetVerticalLCD) {
+			t.Error("measuring a glyph prepared vertical LCD")
+		}
+	})
 }
 
 // TestScalerContextHoldsItsSizeWeakly checks that a scaler context keeps using the prepared size it hints with while
@@ -282,5 +610,105 @@ func TestSetHintingStyle(t *testing.T) {
 	}
 	if SetHintingStyle(HintingStyleClassic) || CurrentHintingStyle() != HintingStyleClearType {
 		t.Error("the style changed after text was hinted")
+	}
+}
+
+// TestMeasuringHintsForTheTargetDrawingUses checks that measuring hints subpixel text for the target drawing on an LCD
+// device does: LCD while the text is small enough for it, grayscale above the size drawing refuses LCD at.
+func TestMeasuringHintsForTheTargetDrawingUses(t *testing.T) {
+	identity := geom.IdentityMatrix()
+	for _, size := range []float32{16, maxSizeForLCDText, maxSizeForLCDText + 16} {
+		f := loadMigratedTestFont(t, size)
+		f.SetHinting(HintingFull)
+		f.SetEdging(EdgingSubpixelAntiAlias)
+		rec, effects := MakeRecAndEffects(f, nil, &identity, &DeviceProps{PixelGeometry: PixelGeometryRGBH})
+		drawing := NewScalerContext(f.Typeface(), rec, effects).hinter()
+		st, _ := makeCanonicalized(f, nil)
+		if measuring := st.hintedSize(); drawing == nil || measuring != drawing {
+			t.Errorf("size %v: measuring hints with target %v, not the one drawing uses", size, st.hintTarget)
+		}
+	}
+}
+
+// TestHintedAdvancesFollowTheGlyphsLane checks that a typeface with color or bitmap glyphs still gives the glyphs drawn
+// through the outline lane their hinted advances, when drawing and when measuring: the lane is decided per glyph.
+func TestHintedAdvancesFollowTheGlyphsLane(t *testing.T) {
+	identity := geom.IdentityMatrix()
+	f := loadMigratedTestFont(t, 12.5)
+	f.SetHinting(HintingFull)
+	tf := f.Typeface()
+	// The test font has neither color nor bitmap glyphs, so every glyph stays on the outline lane.
+	tf.hasCOLR, tf.hasBitmaps = true, true
+	gid := tf.UnicharToGlyph('m')
+	// Fitted for 13 pixels, as the font asks for whole sizes.
+	want := float32(math.Round(float64(tf.faceHAdvance(opentype.GID(gid)) / float32(tf.upem) * 13)))
+	rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
+	strike := NewStrikeCache().FindOrCreateStrike(&StrikeSpec{Typeface: tf, Rec: rec, Effects: effects})
+	var width [1]float32
+	f.GlyphWidths([]uint16{gid}, width[:])
+	if drawn := strike.Metrics([]uint16{gid}, nil)[0].AdvanceX; drawn != want || width[0] != want {
+		t.Errorf("'m': drawn %v, measured %v, want the hinted %v", drawn, width[0], want)
+	}
+	// Learning the lane takes drawing's metrics, so it is learned once per glyph and size.
+	st, _ := makeCanonicalized(f, nil)
+	key := glyphKey{size: st.hintedSize().key, gid: gid}
+	if outline, ok := tf.hinting.shard(key).outlineLane.get(key, perShardLimit); !ok || !outline {
+		t.Errorf("'m': lane remembered %v (%v), want the outline lane remembered", outline, ok)
+	}
+}
+
+// TestStyledMeasuringPreparesOneTarget checks that measuring styled subpixel text prepares the size for the target
+// measuring hints with alone.
+func TestStyledMeasuringPreparesOneTarget(t *testing.T) {
+	const size = 12.25
+	f := loadMigratedTestFont(t, size)
+	f.SetEdging(EdgingSubpixelAntiAlias)
+	f.SetHinting(HintingFull)
+	spec := &stroke.PaintSpec{Style: stroke.PaintStyleStroke, Width: 1, MiterLimit: 4}
+	var bounds [1]geom.Rect
+	GlyphBoundsWithPaint(f, []uint16{f.Typeface().UnicharToGlyph('m')}, spec, bounds[:])
+	h := &f.Typeface().hinting
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for target, want := range map[tthint.Target]bool{tthint.TargetLCD: true, tthint.TargetNormal: false} {
+		if _, ok := h.sizes.get(hintKey{ppemBits: math.Float32bits(size), target: target}, maxHintInstances); ok != want {
+			t.Errorf("target %v prepared: %v, want %v", target, ok, want)
+		}
+	}
+}
+
+// TestStyledSubpixelBoundsCoverTheFilterFringe checks that styled subpixel text is measured as drawing bounds it:
+// drawn from its path through the LCD filter, which spills coverage a pixel past the path, so a stroked glyph's mask
+// must lie within the bounds measured for it, hinted or not.
+func TestStyledSubpixelBoundsCoverTheFilterFringe(t *testing.T) {
+	identity := geom.IdentityMatrix()
+	paint := &ScalerPaint{Style: stroke.PaintStyleStroke, Width: 1.3, MiterLimit: 4, Color: colorcore.Black}
+	spec := &stroke.PaintSpec{Style: stroke.PaintStyleStroke, Width: 1.3, MiterLimit: 4}
+	for _, hinting := range []Hinting{HintingNormal, HintingFull} {
+		for _, size := range []float32{12, 20} {
+			f := loadMigratedTestFont(t, size)
+			f.SetEdging(EdgingSubpixelAntiAlias)
+			f.SetHinting(hinting)
+			rec, effects := MakeRecAndEffects(f, paint, &identity, nil)
+			strike := NewStrikeCache().FindOrCreateStrike(&StrikeSpec{Typeface: f.Typeface(), Rec: rec, Effects: effects})
+			checked := 0
+			for gid := range uint16(f.Typeface().nGlyphs) {
+				g := strike.PrepareImage(PackGlyphID(gid))
+				if g == nil || g.IsEmpty() {
+					continue
+				}
+				var measured [1]geom.Rect
+				GlyphBoundsWithPaint(f, []uint16{gid}, spec, measured[:])
+				ink := geom.RectLTRB(float32(g.Left), float32(g.Top), float32(g.Left+g.Width), float32(g.Top+g.Height))
+				if b := measured[0]; ink.Left < b.Left || ink.Top < b.Top || ink.Right > b.Right || ink.Bottom > b.Bottom {
+					t.Errorf("hinting %v, size %v, glyph %d: mask %v outside the measured bounds %v", hinting, size, gid,
+						ink, b)
+				}
+				checked++
+			}
+			if checked < 100 {
+				t.Errorf("hinting %v, size %v: only %d glyphs drawn", hinting, size, checked)
+			}
+		}
 	}
 }

@@ -29,6 +29,12 @@ type Instance struct {
 	graphics         retainedState
 	scale            int32
 	clearType        clearTypeState
+	// hdmxSize is the size whose hdmx record supplies advances, -1 for none.
+	hdmxSize int
+	// hinted is false at a size the font turns hinting off at, where glyphs are loaded unhinted.
+	hinted bool
+	// queries are the questions about the target the font and control value programs asked (Queries).
+	queries TargetQueries
 }
 
 // scratch is the memory one glyph load needs, which the font decides, whatever the size: it is pooled per Font
@@ -57,16 +63,19 @@ type scratch struct {
 	twilightCopied bool
 	// mode is the backward compatibility mode the glyph's last program left, loadModeUnset before any has run.
 	mode loadMode
+	// queries are the questions about the target the glyph's programs have asked.
+	queries TargetQueries
 }
-
-// ErrHintingDisabled is returned by NewInstance when the font turns hinting off at the requested size, which fonts do
-// for sizes their instructions were not written for: through its control value program, or under ClearTypeEnhanced
-// through its gasp table.
-var ErrHintingDisabled = errors.New("the font disables its instructions at this size")
 
 // NewInstance prepares the font for hinting at ppem pixels per em, which need not be a whole number unless the font
 // insists, and with the given ClearType behaviors. It fails if the font's setup programs do, in which case the font is
 // best drawn unhinted at this size.
+//
+// A font can also turn hinting off at a size, which fonts do for sizes their instructions were not written for:
+// through its control value program, or under ClearTypeEnhanced through its gasp table. The instance then loads
+// glyphs unhinted (IsHinted), as Skrifa draws them: at the size the interpreter would have run at when the program
+// turned hinting off, since FreeType chooses its scale before it reads the program's flag, and at the requested size
+// when the gasp table did, since FreeType reads that first.
 func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instance, error) {
 	if !(ppem > 0) || ppem > 0x4000 {
 		return nil, errors.New("invalid size")
@@ -89,6 +98,8 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 	in := &Instance{
 		font:             f,
 		scale:            scale,
+		hdmxSize:         f.hdmxSize(int(roundedPPEM)),
+		hinted:           true,
 		functions:        make([]definition, f.maxFunctionDefs),
 		instructions:     make([]definition, f.maxInstrDefs),
 		cvt:              make([]int32, len(f.cvt)),
@@ -131,13 +142,15 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 		return nil, err
 	}
 	in.graphics = e.gs.retainedState
-	// Bit 0 of the instruction control flags disables the glyph programs entirely.
-	if in.graphics.instructControl&1 != 0 {
-		return nil, ErrHintingDisabled
-	}
-	// A font that clears the ClearType grid fitting flag for the size asks not to be grid fit at all.
-	if in.clearType.isNativeEnhanced() && target.isSmooth() && !in.clearType.policy.gridFit {
-		return nil, ErrHintingDisabled
+	in.queries = e.queries
+	switch {
+	case in.graphics.instructControl&1 != 0:
+		// Bit 0 of the instruction control flags disables the glyph programs entirely.
+		in.hinted = false
+	case in.clearType.isNativeEnhanced() && target.isSmooth() && !in.clearType.policy.gridFit:
+		// A font that clears the ClearType grid fitting flag for the size asks not to be grid fit at all.
+		in.hinted = false
+		in.scale = divFixed(int32(ppem*64), int32(f.unitsPerEm))
 	}
 	return in, nil
 }
@@ -175,6 +188,14 @@ func (in *Instance) Bytes() int {
 	return int(unsafe.Sizeof(*in)) + (len(in.functions)+len(in.instructions))*int(unsafe.Sizeof(definition{})) +
 		4*(len(in.cvt)+len(in.storage)) + len(in.twilightScaled)*int(2*unsafe.Sizeof(Point{})+1)
 }
+
+// Queries returns the questions about the target the font and control value programs asked. What those leave behind
+// is what every glyph program starts from, so for another smooth target that answers one of them differently any
+// glyph may come out differently.
+func (in *Instance) Queries() TargetQueries { return in.queries }
+
+// IsHinted reports whether glyphs are hinted, false at a size the font turns hinting off at.
+func (in *Instance) IsHinted() bool { return in.hinted }
 
 // roundCompositeXOffset reports whether the horizontal offset of a component that asks to be rounded to the grid is
 // rounded to a whole pixel. Under ClearTypeClassic it never is, as in FreeType 2.13. Under ClearTypeEnhanced it is
@@ -259,6 +280,7 @@ func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags [
 	s.work = e.work
 	s.cvtWritten = e.cvtScratch == nil
 	s.storageWritten = e.storageScratch == nil
+	s.queries |= e.queries
 	s.mode = loadModeNative
 	if e.gs.backwardCompatibility {
 		s.mode = loadModeCompatible

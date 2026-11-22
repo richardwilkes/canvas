@@ -32,6 +32,20 @@ func (t Target) isGrayscaleClearType() bool { return t == TargetNormal || t == T
 
 func (t Target) isVerticalLCD() bool { return t == TargetVerticalLCD }
 
+// TargetQueries are the questions about the rendering target that a glyph's hinting asked (GETINFO) and that the smooth
+// targets answer differently. Instructions see nothing else of the target, so the smooth targets hint a glyph that
+// asked none of them alike.
+type TargetQueries uint8
+
+// The possible TargetQueries bits.
+const (
+	// QueriedVerticalLCD is asking whether subpixels are vertical, which TargetVerticalLCD alone answers yes.
+	QueriedVerticalLCD TargetQueries = 1 << iota
+	// QueriedGrayscaleClearType is asking whether ClearType renders in grayscale, which TargetNormal and TargetLight
+	// answer yes.
+	QueriedGrayscaleClearType
+)
+
 // Point flag bits. onCurve is the font format's; the touched markers are the interpreter's own.
 const (
 	flagOnCurve  = 0x01

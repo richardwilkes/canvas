@@ -121,6 +121,8 @@ type engine struct {
 	// loadMode carries the backward compatibility mode an earlier glyph program of the same glyph left, which the next
 	// one starts in (Instance.hint).
 	loadMode loadMode
+	// queries are the questions about the target the programs run so far have asked.
+	queries TargetQueries
 }
 
 // loadMode is the backward compatibility mode of a glyph load once one of its programs has run.

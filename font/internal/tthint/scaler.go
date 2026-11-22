@@ -21,6 +21,18 @@ type Outline struct {
 	OnCurve []bool
 	// ContourEnds holds the index of the last point of each contour.
 	ContourEnds []uint16
+	// Advance is the glyph's advance width in 26.6 pixels at the size it was hinted for, which for a font that asks
+	// for whole sizes is the rounded one: the distance between the two horizontal phantom points, as its programs
+	// left them. When the glyph's programs start outside backward compatibility, the hdmx table's width for the size
+	// takes its place where the table has one, as in Skrifa and FreeType (hdmxSize): the mode they start in decides,
+	// as FreeType settles the width before any of them runs, not the one a program may switch to. At a size the font
+	// turns hinting off at it is the unhinted advance, as in Skrifa and FreeType 2.15.0; FreeType 2.13.2 takes the hdmx
+	// width there too, for a font that has turned backward compatibility off. It is set for a glyph with no outline too.
+	Advance int32
+	// Queries are the questions about the target the glyph's own programs asked. Hinted for another smooth target the
+	// glyph comes out the same unless it, or the size's setup (Instance.Queries), asked a question that target answers
+	// differently, so a caller that wants the glyph for several targets need only hint it again for those.
+	Queries TargetQueries
 }
 
 // scaler loads one glyph: it scales its points, composes its components and runs the glyph programs. The points of
@@ -46,8 +58,16 @@ func (in *Instance) Outline(gid uint16, dst *Outline) bool {
 	s.work = 0
 	s.cvtWritten, s.storageWritten, s.twilightCopied = false, false, false
 	s.mode = loadModeUnset
+	s.queries = 0
 	if !sc.load(int(gid), 0) {
 		return false
+	}
+	dst.Queries = s.queries
+	dst.Advance = sc.phantom[1].X - sc.phantom[0].X
+	if in.hinted && !in.backwardCompatibility() {
+		if width, ok := in.font.hdmxWidth(in.hdmxSize, int(gid)); ok {
+			dst.Advance = width * 64
+		}
 	}
 	dst.Points = append(dst.Points[:0], s.scaled[:sc.points]...)
 	// The outline is placed so that its origin, the first phantom point, is at zero.
@@ -165,7 +185,10 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 		scaled[i] = sc.scalePoint(p)
 	}
 	copy(sc.phantom[:], scaled[pointCount:])
-	if len(glyph.instructions) != 0 {
+	switch {
+	case !sc.in.hinted:
+		// Nothing is rounded either.
+	case len(glyph.instructions) != 0:
 		s.original = grow(s.original, len(scaled))
 		copy(s.original, scaled)
 		for i := pointCount; i < len(scaled); i++ {
@@ -174,7 +197,7 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 		if sc.in.hint(s, unscaled, s.original, scaled, flags, contours, glyph.instructions, false) {
 			copy(sc.phantom[:], scaled[pointCount:])
 		}
-	} else if !sc.in.loadBackwardCompatibility(sc.s) {
+	case !sc.in.loadBackwardCompatibility(sc.s):
 		for i, p := range scaled[pointCount:] {
 			sc.phantom[i] = Point{X: round26(p.X), Y: round26(p.Y)}
 		}
@@ -243,7 +266,7 @@ func (sc *scaler) loadComposite(body []byte, depth int) bool {
 				y = mulFixed(y, hypot16(yy, yx))
 			}
 			offset = sc.scalePoint(Point{X: x, Y: y})
-			if c.flags&compRoundXYToGrid != 0 {
+			if c.flags&compRoundXYToGrid != 0 && sc.in.hinted {
 				// The horizontal offset only lands on the pixel grid when the target is too coarse to place it more
 				// precisely.
 				if sc.in.roundCompositeXOffset() {
@@ -272,7 +295,7 @@ func (sc *scaler) loadComposite(body []byte, depth int) bool {
 	}
 	// A composite whose components have no points runs no program of its own, and keeps its phantom points as they
 	// are, as in FreeType. Skrifa runs it.
-	if len(instructions) == 0 || sc.points == pointBase {
+	if len(instructions) == 0 || !sc.in.hinted || sc.points == pointBase {
 		return true
 	}
 	// The composite's own program sees all of its components' points as one glyph, already scaled, so the "unscaled"

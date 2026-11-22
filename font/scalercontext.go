@@ -506,7 +506,9 @@ type glyphMetrics struct {
 }
 
 // generateMetrics computes a glyph's metrics through its lane: the COLR bounds, the bitmap-strike quad, or the outline
-// control box, plus the linear advance through the single matrix (unhinted; bitmap-font advances stay linear too).
+// control box, plus the advance: the linear one through the single matrix, unless the strike is hinted without linear
+// metrics and the glyph is drawn through the outline lane, when it is the hinted one (see hinting.go). Color and
+// bitmap-strike glyphs keep the linear advance, whatever the rest of their typeface does.
 func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 	var mx glyphMetrics
 	gid := packedID.GlyphID()
@@ -516,6 +518,15 @@ func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 	advVec := c.single.MapVector(geom.Pt(adv, 0))
 	mx.advanceX = advVec.X
 	mx.advanceY = advVec.Y
+	// The outline lane is the only one hinted, so it alone takes the hinted advance. A hinted strike is an upright
+	// uniform scale, so its advance is along x.
+	hintAdvance := func() {
+		if c.hints && c.rec.Flags&recFlagLinearMetrics == 0 {
+			if hinted, ok := c.hintedBox(gid).hintedAdvance(); ok {
+				mx.advanceX = hinted
+			}
+		}
+	}
 
 	// COLR lanes (checked first). COLRv1 paint graphs (preferred over v0 records when both exist, per the spec's search
 	// order) take their bounding box from the ClipList when present, else a measuring traversal of the paint graph;
@@ -565,12 +576,14 @@ func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 			// to the strike's box.
 			mx.maskFormat = c.rec.Format
 			mx.bounds = c.outlineDeviceBounds(packedID, gid, mx.maskFormat)
+			hintAdvance()
 			return mx
 		}
 	}
 
 	// The outline control-box lane: map the extents quad through the single matrix, offset by the sub-pixel position,
 	// then the LCD outset (updateGlyphBoundsIfLCD).
+	hintAdvance()
 	mx.maskFormat = c.rec.Format
 	if bounds, hinted := c.hintedBounds(gid); hinted {
 		mx.bounds = c.offsetBoundsIfSubpixel(packedID, bounds, c.rec.isSubpixel())
@@ -810,9 +823,15 @@ func satUint16I(v int64) uint16 {
 // outsets. The fromLCD outset applies to LCD16 masks and to A8 masks generated through the LCD filter lane
 // (recFlagGenA8FromLCD).
 func generateMetricsFromPath(g *Glyph, devPath *path.Path, verticalLCD, a8FromLCD, hairline bool) {
-	bounds := devPath.Bounds()
+	fromLCD := g.Format == MaskLCD16 || (g.Format == MaskA8 && a8FromLCD)
+	saturateGlyphBounds(g, pathMaskBounds(devPath.Bounds(), fromLCD, verticalLCD, hairline))
+}
+
+// pathMaskBounds returns the bounds of the mask drawn from a path with the given bounds: a mask filtered through the
+// LCD lane (fromLCD) gains a pixel on each side in the sampling direction, where the filter spills coverage, and a
+// hairline one on every side.
+func pathMaskBounds(bounds geom.Rect, fromLCD, verticalLCD, hairline bool) geom.Rect {
 	if !bounds.IsEmpty() {
-		fromLCD := g.Format == MaskLCD16 || (g.Format == MaskA8 && a8FromLCD)
 		needExtraWidth := (fromLCD && !verticalLCD) || hairline
 		needExtraHeight := (fromLCD && verticalLCD) || hairline
 		if needExtraWidth {
@@ -826,7 +845,7 @@ func generateMetricsFromPath(g *Glyph, devPath *path.Path, verticalLCD, a8FromLC
 			bounds.Bottom++
 		}
 	}
-	saturateGlyphBounds(g, bounds)
+	return bounds
 }
 
 // internalGetPath resolves the glyph's path: the device outline, sub-pixel offset, then path effect and stroke applied

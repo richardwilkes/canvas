@@ -30,14 +30,20 @@ func triangleFontWithPrep(t *testing.T, prep []byte, programs ...[]byte) *Instan
 		0, compArgsAreXYValues | compMoreComponents, 0, 0, 0, 0,
 		0, compArgsAreXYValues, 0, 1, 0, 0,
 	}
+	var glyphs [][]byte
+	for _, program := range programs {
+		glyphs = append(glyphs, testTriangle(program))
+	}
+	return glyphFont(t, prep, nil, append(glyphs, composite)...)
+}
+
+// glyphFont returns a 1000 unit font of the given glyph records, which may be empty, at 10 ppem: 100 units are a pixel.
+// advances, if any, are the glyphs' advance widths, with no side bearings.
+func glyphFont(t *testing.T, prep []byte, advances []uint16, glyphs ...[]byte) *Instance {
+	t.Helper()
 	var glyf []byte
 	loca := make([]byte, 4)
-	for _, g := range append(programs, nil) {
-		if g == nil {
-			g = composite
-		} else {
-			g = testTriangle(g)
-		}
+	for _, g := range glyphs {
 		glyf = append(glyf, g...)
 		glyf = append(glyf, make([]byte, -len(glyf)&3)...)
 		loca = binary.BigEndian.AppendUint32(loca, uint32(len(glyf)))
@@ -46,12 +52,22 @@ func triangleFontWithPrep(t *testing.T, prep []byte, programs ...[]byte) *Instan
 	binary.BigEndian.PutUint16(head[18:], 1000)
 	binary.BigEndian.PutUint16(head[50:], 1)
 	maxp := make([]byte, 32)
-	binary.BigEndian.PutUint16(maxp[4:], uint16(len(programs)+1))
+	binary.BigEndian.PutUint16(maxp[4:], uint16(len(glyphs)))
 	binary.BigEndian.PutUint16(maxp[16:], 1)  // twilight points
 	binary.BigEndian.PutUint16(maxp[18:], 1)  // storage
 	binary.BigEndian.PutUint16(maxp[24:], 16) // stack
 	tables := map[string][]byte{"head": head, "maxp": maxp, "glyf": glyf, "loca": loca, "prep": prep}
 	tables["cvt "] = []byte{0, 0}
+	if len(advances) != 0 {
+		hhea := make([]byte, 36)
+		binary.BigEndian.PutUint16(hhea[34:], uint16(len(advances)))
+		var hmtx []byte
+		for _, advance := range advances {
+			hmtx = binary.BigEndian.AppendUint16(hmtx, advance)
+			hmtx = append(hmtx, 0, 0)
+		}
+		tables["hhea"], tables["hmtx"] = hhea, hmtx
+	}
 	font, err := NewFont(lookup(tables))
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +77,28 @@ func triangleFontWithPrep(t *testing.T, prep []byte, programs ...[]byte) *Instan
 		t.Fatal(err)
 	}
 	return in
+}
+
+// TestTargetQueries checks that the questions about the target a size's setup asks are reported by the instance, and
+// those a glyph's programs ask by its outline, a composite's including its components', each glyph load afresh.
+func TestTargetQueries(t *testing.T) {
+	asks := func(selector byte) []byte { return []byte{opPUSHW0, selector, 0, opGETINFO, opPOP} }
+	in := triangleFontWithPrep(t, asks(0x01), asks(0x10), []byte{opPUSHB0, 0, opPOP})
+	if got := in.Queries(); got != QueriedVerticalLCD {
+		t.Errorf("setup queries %b, want vertical LCD", got)
+	}
+	var o Outline
+	for _, tc := range []struct {
+		gid  uint16
+		want TargetQueries
+	}{{0, QueriedGrayscaleClearType}, {1, 0}, {2, QueriedGrayscaleClearType}, {1, 0}} {
+		if !in.Outline(tc.gid, &o) {
+			t.Fatalf("glyph %d did not load", tc.gid)
+		}
+		if o.Queries != tc.want {
+			t.Errorf("glyph %d queries %b, want %b", tc.gid, o.Queries, tc.want)
+		}
+	}
 }
 
 // TestComponentsShareProgramState checks that what one component's program writes to the control values, the storage
@@ -121,6 +159,43 @@ func TestComponentsShareBackwardCompatibility(t *testing.T) {
 	}
 	if !in.Outline(1, &o) || o.Points[1].X != 64 {
 		t.Errorf("glyph 1 alone has its point at %v, want it left in backward compatibility mode", o.Points[1])
+	}
+}
+
+// TestUninstructedComponentAfterWaiver checks that a component with no instructions, loaded after another's program
+// turned backward compatibility off, has its phantom points rounded as outside the mode, as in FreeType, which here
+// gives the composite the rounded advance of the component whose metrics it uses.
+func TestUninstructedComponentAfterWaiver(t *testing.T) {
+	// Glyph 1 is 150 units wide, a pixel and a half; the composite takes its metrics.
+	composite := []byte{
+		0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, compArgsAreXYValues | compMoreComponents, 0, 0, 0, 0,
+		compUseMyMetrics >> 8, compArgsAreXYValues, 0, 1, 0, 0,
+	}
+	in := glyphFont(t, nil, []uint16{100, 150, 0},
+		testTriangle([]byte{opPUSHB0 + 1, 4, 3, opINSTCTRL}), testTriangle(nil), composite)
+	var o Outline
+	if !in.Outline(2, &o) || o.Advance != 128 {
+		t.Errorf("composite advance %d, want 128, the component's rounded", o.Advance)
+	}
+	if !in.Outline(1, &o) || o.Advance != 96 {
+		t.Errorf("glyph 1 alone has advance %d, want 96, unrounded in backward compatibility mode", o.Advance)
+	}
+}
+
+// TestCompositeWithoutPointsRunsNoProgram checks that a composite of a glyph with no outline does not run its own
+// program, as in FreeType, and keeps its advance unrounded.
+func TestCompositeWithoutPointsRunsNoProgram(t *testing.T) {
+	// The composite is 650 units wide, six pixels and a half, and its program would move its advance two pixels right.
+	program := []byte{opPUSHB0 + 1, 4, 3, opINSTCTRL, opSVTCA0 + 1, opPUSHB0 + 1, 1, 128, opSHPIX}
+	composite := []byte{0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0}
+	composite = append(composite, compHaveInstructions>>8, compArgsAreXYValues, 0, 0, 0, 0)
+	composite = binary.BigEndian.AppendUint16(composite, uint16(len(program)))
+	composite = append(composite, program...)
+	in := glyphFont(t, nil, []uint16{650, 650}, nil, composite)
+	var o Outline
+	if !in.Outline(1, &o) || o.Advance != 416 {
+		t.Errorf("composite advance %d, want 416, as scaled", o.Advance)
 	}
 }
 

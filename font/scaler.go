@@ -13,11 +13,16 @@
 //
 //   - makeCanonicalized decides whether the strike measures at the requested size or at the canonical path size
 //     (canonicalTextSizeForPaths = 64) with a strike→source scale, dropping the paint in the canonical case.
-//   - Advances are always linear, at every hinting level: the design-space advance mapped through the text matrix,
-//     the same values an unhinted linear-metrics lane would produce.
+//   - Advances are linear: the design-space advance mapped through the text matrix. The exception is HintingFull
+//     without linear metrics, where a hinted glyph's advance is the hinter's, rounded to a whole pixel (hintedBox), the
+//     same advance its strike draws with.
 //   - Fill bounds come from the glyph extents (the outline control box) mapped through the text matrix and rounded out
 //     (saturateBounds) — except for the color and bitmap-strike lanes, whose extent the control box does not describe:
-//     those come from the drawing scaler itself (scalerContext), the same source SkFont::measureText routes through.
+//     those come from the drawing strike itself (laneGlyph), the same source SkFont::measureText routes through. A
+//     typeface with bitmap strikes takes its outline control box from the outline, which its extents do not describe.
+//     With HintingFull they come from the hinted outline's control box instead (hintedBounds), since that is what is
+//     drawn and hinting moves edges off the design extents. Subpixel text joins the ink it has where it is drawn for
+//     grayscale, where LCD is refused (hintedBounds).
 //   - Styled bounds (stroke and/or path effect) come from the styled outline path's bounds: for the no-device strike
 //     the post 2x2 is identity, so the style applies directly in text-matrix space.
 //   - Glyphs whose bounds are empty in either dimension are zeroed.
@@ -28,11 +33,13 @@ package font
 
 import (
 	"math"
+	"slices"
 
 	"github.com/go-text/typesetting/font/opentype"
 
 	tsfont "github.com/go-text/typesetting/font"
 
+	"github.com/richardwilkes/canvas/font/internal/tthint"
 	"github.com/richardwilkes/canvas/geom"
 	"github.com/richardwilkes/canvas/path"
 	"github.com/richardwilkes/canvas/stroke"
@@ -46,7 +53,8 @@ const canonicalTextSizeForPaths = 64
 type strike struct {
 	pathEffect    stroke.PathEffect
 	t             *Typeface
-	scaler        *ScalerContext // the color/bitmap-lane bounds source, built on first use by scalerContext
+	lanes         *Strike     // the color/bitmap-lane bounds source, looked up on first use by laneGlyph
+	hinter        *hintedSize // the prepared size, once looked up (hintedSize)
 	size          float32
 	scaleX        float32
 	skewX         float32
@@ -54,7 +62,12 @@ type strike struct {
 	miterLimit    float32
 	cap           stroke.Cap
 	join          stroke.Join
+	hintTarget    tthint.Target // the rendering the font's edging asks hinting for, when hinted
+	hinterKnown   bool
 	strokeAndFill bool
+	lcdFiltered   bool // styled glyphs are drawn through the LCD filter, which spills a pixel past the path
+	hinted        bool // HintingFull was asked for, so fill bounds follow the hinted outline where there is one
+	linearMetrics bool // advances stay linear even where the glyph is hinted
 }
 
 // makeCanonicalized returns the strike to measure with and the strike→source scale to apply to the results.
@@ -77,7 +90,32 @@ func makeCanonicalized(f *Font, paint *stroke.PaintSpec) (st strike, strikeToSou
 	if paint != nil {
 		st.pathEffect = paint.PathEffect
 	}
+	if st.frameWidth >= 0 || st.pathEffect != nil {
+		// Subpixel text is drawn through the LCD filter, styled glyphs from their path (generateMetricsFromPath), as an
+		// LCD mask or, where LCD is refused, an A8 one (MakeRecAndEffects, recFlagGenA8FromLCD), so whatever the device.
+		// On a vertically striped display the filter spills vertically instead, which measuring cannot know.
+		st.lcdFiltered = f.edging == EdgingSubpixelAntiAlias
+	}
+	st.setHinting(f)
 	return st, strikeToSourceScale
+}
+
+// setHinting records what the font asks of hinting, for a strike at the font's own size. The target is the one drawing
+// picks at that size on an LCD device: subpixel edging hints for LCD unless the text is too big for it, a gate drawing
+// applies whatever the device (MakeRecAndEffects) and which is asked here through the same function. What measuring
+// cannot know is the device, so subpixel text is measured as hinted for LCD with horizontal stripes, joined by the ink
+// of the glyphs that are hinted elsewhere where LCD is refused for them (no device, unknown pixel geometry,
+// device-independent fonts); a glyph's ink on a vertically striped display joins run bounds alone (hintedBounds).
+func (st *strike) setHinting(f *Font) {
+	if f.hinting != HintingFull {
+		return
+	}
+	st.hinted = true
+	st.linearMetrics = f.flags&flagLinearMetrics != 0
+	st.hintTarget = tthint.TargetNormal
+	if f.edging == EdgingSubpixelAntiAlias && !tooBigForLCD(&ScalerRec{TextSize: st.size}, false) {
+		st.hintTarget = tthint.TargetLCD
+	}
 }
 
 // shouldDrawAsPath reports whether the font/paint combination should be measured/drawn as a path rather than through
@@ -118,33 +156,48 @@ func (st *strike) mapDesign(x, y float32) geom.Point {
 	return geom.Pt(st.size*st.scaleX*px+st.size*st.skewX*py, st.size*py)
 }
 
-// glyphAdvance returns the x-advance of gid in strike space (the linear-metrics lane: design advance through the text
-// matrix).
+// glyphAdvance returns the x-advance of gid in strike space: the design advance through the text matrix, or under
+// HintingFull without linear metrics the hinter's whole-pixel advance for a glyph drawn through the outline lane.
 func (st *strike) glyphAdvance(gid uint16) float32 {
 	t := st.t
 	if t.face == nil || t.upem <= 0 || int(gid) >= t.nGlyphs || st.degenerate() {
 		return 0
 	}
+	if !st.linearMetrics {
+		if size := st.hintedSize(); size != nil && st.drawnAsOutline(size, gid) {
+			if hinted, use := size.measuredBox(gid).hintedAdvance(); use {
+				return hinted
+			}
+		}
+	}
 	adv := t.faceHAdvance(opentype.GID(gid))
 	return adv / float32(t.upem) * st.size * st.scaleX
 }
 
-// scalerContext returns (building it on first use) a drawing scaler over this strike's own configuration: the same text
-// matrix, no post 2x2 — the no-device strike has none — and no style, since the lanes it is consulted for take their
-// bounds from their own tables rather than from a path. Its single matrix is therefore exactly the matrix mapDesign
-// applies.
-func (st *strike) scalerContext() *ScalerContext {
-	if st.scaler == nil {
-		st.scaler = NewScalerContext(st.t, ScalerRec{
-			TypefaceID: st.t.UniqueID(),
-			TextSize:   st.size,
-			PreScaleX:  st.scaleX,
-			PreSkewX:   st.skewX,
-			Post2x2:    [4]float32{1, 0, 0, 1},
-			FrameWidth: -1,
-		}, ScalerEffects{})
+// laneGlyph returns gid's glyph from the cached drawing strike (looked up on first use) over this strike's own
+// configuration: the same text matrix, no post 2x2 — the no-device strike has none — and no style, since the lanes it
+// is consulted for take their bounds from their own tables rather than from a path. Its single matrix is therefore
+// exactly the matrix mapDesign applies. Going through the strike cache, as Skia measures through its strikes, keeps a
+// glyph's lane and bounds across measurements instead of running the scaler again for every glyph of every one.
+func (st *strike) laneGlyph(gid uint16) *Glyph {
+	if st.lanes == nil {
+		spec := StrikeSpec{Typeface: st.t, Rec: st.laneRec()}
+		st.lanes = spec.FindOrCreateStrike()
 	}
-	return st.scaler
+	var one [1]*Glyph
+	return st.lanes.Metrics([]uint16{gid}, one[:0])[0]
+}
+
+// laneRec is the scaler rec of the strike laneGlyph consults.
+func (st *strike) laneRec() ScalerRec {
+	return ScalerRec{
+		TypefaceID: st.t.UniqueID(),
+		TextSize:   st.size,
+		PreScaleX:  st.scaleX,
+		PreSkewX:   st.skewX,
+		Post2x2:    [4]float32{1, 0, 0, 1},
+		FrameWidth: -1,
+	}
 }
 
 // glyphBounds returns the integer-aligned glyph bounds in strike space (the strike's glyph rect): rounded out, zeroed
@@ -159,15 +212,61 @@ func (st *strike) glyphBounds(gid uint16) geom.Rect {
 	// instead, or a caller sizing a surface from MeasureText would clip the emoji it asked about. The check comes
 	// before the styled lane because makeGlyph orders it that way too: those lanes set neverRequestPath, so the stroke
 	// and path effect never reach the glyph they draw either.
+	//
+	// A Glyph's rect is clamped to int16 edges, as Skia's SkGlyph is, which measuring never did; where the clamp may
+	// have cut the rect, the bounds are measured again without it.
+	var lane *Glyph
 	if t.hasCOLR || t.hasBitmaps {
-		if mx := st.scalerContext().generateMetrics(PackGlyphID(gid)); mx.extraBits != scalerBitsNone {
-			return saturateBounds(mx.bounds)
+		if lane = st.laneGlyph(gid); lane.scalerBits != scalerBitsNone {
+			if mayBeClamped(lane) {
+				mx := NewScalerContext(t, st.laneRec(), ScalerEffects{}).generateMetrics(PackGlyphID(gid))
+				return saturateBounds(mx.bounds)
+			}
+			return glyphRect(lane)
 		}
 	}
 	if st.frameWidth >= 0 || st.pathEffect != nil {
 		return st.styledGlyphBounds(gid)
 	}
-	ext, ok := t.faceGlyphExtents(opentype.GID(gid))
+	r, hinted, grayscale := st.hintedBounds(gid)
+	if !hinted {
+		if lane != nil && !mayBeClamped(lane) {
+			// The drawing strike measured the unhinted outline as designBounds does, through the same matrix, and keeps it.
+			r = glyphRect(lane)
+		} else {
+			r = st.designBounds(gid)
+		}
+	}
+	r.Join(grayscale)
+	return saturateBounds(r)
+}
+
+// glyphRect returns g's bounds, empty if they are empty in either dimension.
+func glyphRect(g *Glyph) geom.Rect {
+	if g.IsEmpty() {
+		return geom.Rect{}
+	}
+	return g.Rect()
+}
+
+// mayBeClamped reports whether g's rect reaches the int16 range its edges are clamped to (saturateGlyphBounds), so
+// that the bounds it was made from may have reached past it.
+func mayBeClamped(g *Glyph) bool {
+	return g.Left <= math.MinInt16 || g.Top <= math.MinInt16 ||
+		g.Left+g.Width >= math.MaxInt16 || g.Top+g.Height >= math.MaxInt16
+}
+
+// designBounds returns the control box of gid's unhinted outline through the text matrix, in strike space: empty if it
+// has none. For a typeface with bitmap strikes the box comes from the outline itself, since the extents lookup answers
+// from the largest strike first, whichever lane draws the glyph (outlineControlBox).
+func (st *strike) designBounds(gid uint16) geom.Rect {
+	var ext tsfont.GlyphExtents
+	var ok bool
+	if st.t.hasBitmaps {
+		ext, ok = outlineControlBox(st.t, gid)
+	} else {
+		ext, ok = st.t.faceGlyphExtents(opentype.GID(gid))
+	}
 	if !ok || (ext.Width == 0 && ext.Height == 0) {
 		return geom.Rect{}
 	}
@@ -178,22 +277,265 @@ func (st *strike) glyphBounds(gid uint16) geom.Rect {
 	p1 := st.mapDesign(ext.XBearing+ext.Width, ext.YBearing)
 	p2 := st.mapDesign(ext.XBearing, ext.YBearing+ext.Height)
 	p3 := st.mapDesign(ext.XBearing+ext.Width, ext.YBearing+ext.Height)
-	r := geom.RectLTRB(
+	return geom.RectLTRB(
 		min(p0.X, p1.X, p2.X, p3.X),
 		min(p0.Y, p1.Y, p2.Y, p3.Y),
 		max(p0.X, p1.X, p2.X, p3.X),
 		max(p0.Y, p1.Y, p2.Y, p3.Y),
 	)
-	return saturateBounds(r)
 }
 
+// drawnAsOutline reports whether gid is drawn through the outline lane, the only one that is hinted, rather than a
+// color or bitmap-strike one, at the size the strike hints at. Drawing decides (generateMetrics), and it is asked only
+// for a typeface that has glyphs of those kinds at all, and once per glyph and size.
+func (st *strike) drawnAsOutline(size *hintedSize, gid uint16) bool {
+	if !st.t.hasCOLR && !st.t.hasBitmaps {
+		return true
+	}
+	return size.drawnAsOutline(gid, func() bool {
+		return st.laneGlyph(gid).scalerBits == scalerBitsNone
+	})
+}
+
+// otherTargets are the targets subpixel text measured for LCD may be drawn for instead, with the question about the
+// target that tells each from LCD (tthint.TargetQueries): grayscale wherever LCD is refused (a layer, a surface without
+// LCD geometry), and vertical LCD on a vertically striped display. A set of them is a mask of their indexes.
+var otherTargets = [...]struct {
+	target tthint.Target
+	query  tthint.TargetQueries
+}{
+	{tthint.TargetNormal, tthint.QueriedGrayscaleClearType},
+	{tthint.TargetVerticalLCD, tthint.QueriedVerticalLCD},
+}
+
+// Sets of otherTargets.
+const (
+	grayscaleTarget uint8 = 1 << 0
+	allOtherTargets uint8 = 1<<len(otherTargets) - 1
+)
+
+// otherSizes are the sizes prepared for the other targets at a strike's size, each looked up on first need, once.
+type otherSizes struct {
+	sizes [len(otherTargets)]*hintedSize
+	known [len(otherTargets)]bool
+}
+
+// get returns the size prepared for otherTargets[j], or nil if the font cannot be hinted for it at the strike's size.
+func (o *otherSizes) get(st *strike, j int) *hintedSize {
+	if !o.known[j] {
+		o.sizes[j], o.known[j] = st.t.hintedSize(st.size, otherTargets[j].target), true
+	}
+	return o.sizes[j]
+}
+
+// hintedInk returns the union of the ink of the glyphs drawn hinted, each offset by its position, in strike space:
+// empty if the strike is not one drawing would hint. That is their measured control boxes and, for text measured for
+// LCD, wherever else drawing for another target (otherTargets) puts them.
+//
+// This has a cost Skia does not pay, as its bounds leave that ink out. The first bounds of subpixel text at a size
+// prepare up to two more sizes for a font whose setup asks (146 of the 316 hinted faces shipped with Windows ask the
+// vertical LCD question, among them Arial, Tahoma, Calibri and Segoe UI, and most of those the grayscale one too) and
+// hint each glyph again for each, two to three times the work of measuring for LCD alone, though the extra ink rarely
+// differs. Measuring glyphs (hintedBounds) asks for grayscale alone, for about 1.5 times the work. A glyph's ink for
+// each target is kept with its LCD box, so later measurements take the one lookup measuring for LCD alone takes.
+func (st *strike) hintedInk(glyphs []uint16, positions []geom.Point) geom.Rect {
+	if !st.hintable() {
+		return geom.Rect{}
+	}
+	glyphs = glyphs[:min(len(glyphs), len(positions))]
+	size := st.hintedSize()
+	var others otherSizes
+	var ink geom.Rect
+	for i, gid := range glyphs {
+		if r := st.glyphInk(size, gid, allOtherTargets, &others); !r.IsEmpty() {
+			ink.Join(r.Offset(positions[i].X, positions[i].Y))
+		}
+	}
+	return ink
+}
+
+// glyphInk returns the ink of gid drawn hinted at size, the strike's own prepared size (nil if the font cannot be
+// hinted there), in strike space: its measured control box and, for text measured for LCD, wherever drawing for the
+// other targets in mask puts it. A font that cannot be hinted for LCD at the size is measured unhinted, as it is then
+// drawn for LCD, and the ink for the other targets joins wherever it can be hinted for them, since there is no setup to
+// tell whether it asked.
+func (st *strike) glyphInk(size *hintedSize, gid uint16, mask uint8, others *otherSizes) (ink geom.Rect) {
+	if size != nil {
+		if !st.drawnAsOutline(size, gid) {
+			return geom.Rect{}
+		}
+		var box hintedBox
+		if st.hintTarget == tthint.TargetLCD {
+			box, ink = st.lcdInk(size, gid, mask, others)
+		} else {
+			box = size.measuredBox(gid)
+		}
+		if box.hinted {
+			ink.Join(box.rect())
+		}
+		return ink
+	}
+	if st.hintTarget != tthint.TargetLCD {
+		return geom.Rect{}
+	}
+	for j := range otherTargets {
+		if mask&(1<<j) == 0 {
+			continue
+		}
+		if s := others.get(st, j); s != nil && st.drawnAsOutline(s, gid) {
+			if box := s.measuredBox(gid); box.hinted {
+				ink.Join(box.rect())
+			}
+		}
+	}
+	return ink
+}
+
+// lcdInk returns gid's control box at size, which is prepared for LCD, and the ink the glyph has where it is drawn for
+// those of the other targets in mask whose question its programs or the size's setup asked.
+//
+// Instructions see nothing of the target but the answers to two questions, so a glyph comes out the same for every
+// smooth target unless one was asked; the setup of many shipped fonts asks. For a glyph that asked, the ink for the
+// target that answers differently is the glyph hinted for it, or unhinted where the font cannot be hinted for that
+// target at the size. The ink for each target is kept with the box, so it is computed once, and the other targets'
+// sizes are looked up only then.
+func (st *strike) lcdInk(size *hintedSize, gid uint16, mask uint8, others *otherSizes) (hintedBox, geom.Rect) {
+	setup := size.instance.Queries()
+	return size.inkBoxes(gid, mask, func(box hintedBox, j int) geom.Rect {
+		if (setup|box.queries)&otherTargets[j].query == 0 {
+			return geom.Rect{}
+		}
+		s := others.get(st, j)
+		if s == nil {
+			return st.designBounds(gid)
+		}
+		if b := s.hintBox(gid); b.hinted {
+			return b.rect()
+		}
+		return geom.Rect{}
+	})
+}
+
+// hintedBounds returns the control box of gid's hinted outline in strike space, ok false if the glyph is drawn
+// unhinted, and, for text measured for LCD, the ink the glyph has where it is drawn for grayscale instead, which can be
+// elsewhere; the caller joins it. Drawing hints under the same conditions (hinterFor) and takes its mask bounds from the
+// same box, so a caller sizing a layer or a dirty rect from GlyphBounds or MeasureText covers the ink.
+//
+// This is exact when text is drawn at the size it was measured at, on a surface with horizontal LCD stripes or where
+// LCD is refused, which is every surface but a vertically striped display's. Under a scaling device matrix the glyphs
+// are hinted for the device size, which a measurement made without a device cannot know; the box is then the hinted
+// one for the font's own size, as the unhinted bounds are the design ones. Nor does a measurement know whether the
+// stripes are vertical, and the ink for vertical LCD is left out, as joining it would cost the first measurement of the
+// many fonts whose setup asks that question a third size, and each glyph a third hinting (hintedInk); run bounds join
+// it.
+func (st *strike) hintedBounds(gid uint16) (bounds geom.Rect, ok bool, grayscale geom.Rect) {
+	size := st.hintedSize()
+	if size == nil {
+		if st.hintable() && st.hintTarget == tthint.TargetLCD {
+			var others otherSizes
+			grayscale = st.glyphInk(nil, gid, grayscaleTarget, &others)
+		}
+		return geom.Rect{}, false, grayscale
+	}
+	var box hintedBox
+	if st.hintTarget == tthint.TargetLCD {
+		var others otherSizes
+		box, grayscale = st.lcdInk(size, gid, grayscaleTarget, &others)
+	} else {
+		box = size.measuredBox(gid)
+	}
+	if !box.hinted {
+		return geom.Rect{}, false, grayscale
+	}
+	return box.rect(), true, grayscale
+}
+
+// hintedSize returns the prepared size drawing would hint this strike's glyphs with, or nil if it would not hint them.
+// It is looked up once per strike, which lives for one measurement.
+func (st *strike) hintedSize() *hintedSize {
+	if !st.hinterKnown {
+		if st.hintable() {
+			st.hinter = st.t.hintedSize(st.size, st.hintTarget)
+		}
+		st.hinterKnown = true
+	}
+	return st.hinter
+}
+
+// hintable reports whether drawing would hint this strike's glyphs if the typeface could be hinted at its size.
+func (st *strike) hintable() bool { return st.hinted && st.scaleX == 1 && st.skewX == 0 }
+
 // styledGlyphBounds computes bounds from the outline in text-matrix space, with any path effect and stroke applied,
-// rounded out.
+// rounded out, and outset as drawing outsets the mask (pathMaskBounds). The outline is the hinted one where drawing
+// styles the hinted one. For text measured for LCD the outline hinted for grayscale joins, styled, where it differs,
+// as filled bounds join its box (hintedBounds).
 func (st *strike) styledGlyphBounds(gid uint16) geom.Rect {
-	devPath := st.glyphPath(gid)
+	size := st.hintedSize()
+	var hinted *tthint.Outline // the outline hinted for the strike's target, nil if the glyph is drawn unhinted
+	var devPath *path.Path
+	if size != nil {
+		outline, _ := hintOutlinePool.Get().(*tthint.Outline)
+		defer hintOutlinePool.Put(outline)
+		if size.measuredOutline(gid, outline) {
+			hinted, devPath = outline, hintedOutlinePath(outline)
+		}
+	}
+	if devPath == nil {
+		devPath = st.glyphPath(gid)
+	}
 	if devPath == nil {
 		return geom.Rect{}
 	}
+	bounds := st.styledPathBounds(devPath)
+	if grayscale := st.grayscalePath(size, hinted, gid); grayscale != nil {
+		bounds.Join(st.styledPathBounds(grayscale))
+	}
+	return saturateBounds(pathMaskBounds(bounds, st.lcdFiltered, false, false))
+}
+
+// grayscalePath returns the path drawing styles for gid where LCD is refused, for text measured for LCD, where it is
+// not the one measured: nil if the glyph cannot be hinted differently for grayscale, since neither its programs nor
+// the size's setup asked, if it is hinted to the same points, or if it is not hinted for grayscale. size is the
+// strike's own prepared size, nil if the font cannot be hinted for LCD there, and lcd the glyph hinted at it, nil if it
+// is drawn unhinted.
+//
+// The setup of many shipped fonts asks, though nearly all their glyphs come out the same (all of Arial's at 12 and
+// 16px, two thirds at 20px), so whether they do is kept with the glyph's LCD box: a glyph that asks is hinted a second
+// time on its first styled measurement, and on later ones only if it differs.
+func (st *strike) grayscalePath(size *hintedSize, lcd *tthint.Outline, gid uint16) *path.Path {
+	if !st.hintable() || st.hintTarget != tthint.TargetLCD {
+		return nil
+	}
+	if size != nil && (size.instance.Queries()|size.measuredBox(gid).queries)&tthint.QueriedGrayscaleClearType == 0 {
+		return nil
+	}
+	grayscale := st.t.hintedSize(st.size, tthint.TargetNormal)
+	if grayscale == nil {
+		if lcd == nil {
+			return nil // unhinted for both
+		}
+		return st.glyphPath(gid)
+	}
+	outline, _ := hintOutlinePool.Get().(*tthint.Outline)
+	defer hintOutlinePool.Put(outline)
+	ok, hinted := false, false
+	hint := func() bool { // hints the glyph for grayscale at most once
+		if !hinted {
+			ok, hinted = grayscale.measuredOutline(gid, outline), true
+		}
+		return ok
+	}
+	if lcd != nil && size.sameForGrayscale(gid, func() bool { return hint() && slices.Equal(lcd.Points, outline.Points) }) {
+		return nil
+	}
+	if !hint() {
+		return nil
+	}
+	return hintedOutlinePath(outline)
+}
+
+// styledPathBounds returns the bounds of devPath with the strike's path effect and stroke applied.
+func (st *strike) styledPathBounds(devPath *path.Path) geom.Rect {
 	rec := stroke.NewStrokeRec(stroke.InitStyleFill)
 	if st.frameWidth >= 0 {
 		rec.SetStrokeStyle(st.frameWidth, st.strokeAndFill)
@@ -213,7 +555,7 @@ func (st *strike) styledGlyphBounds(gid uint16) geom.Rect {
 			devPath = dst
 		}
 	}
-	return saturateBounds(devPath.Bounds())
+	return devPath.Bounds()
 }
 
 // glyphPath returns the glyph outline as a path in strike (text-matrix) space.

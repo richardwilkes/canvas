@@ -22,9 +22,17 @@ import (
 
 // Hinting: with HintingFull, the TrueType instructions a typeface carries are run by the tthint package, a port of
 // Skrifa's interpreter: glyphs are fitted to the pixel grid vertically, and horizontally too where the font asks for
-// it (see the tthint package), and advances and layout are unchanged. It applies only to a strike that is an upright
-// uniform scale, a TrueType typeface with instructions that is not a variable font, and a size the font's own
-// programs agree to run at. Anywhere else the unhinted outline is drawn.
+// it (see the tthint package). It applies only to a strike that is an
+// upright uniform scale, and a TrueType typeface with instructions that is not a variable font. Anywhere else the
+// unhinted outline is drawn. A font can turn hinting off at a size itself, through its control value program or, under
+// HintingStyleClearType, its gasp table: its glyphs then come from the interpreter unhinted, at the size Skrifa draws
+// them at, and with advances rounded as for hinted ones, as FreeType rounds them for any glyph hinting was asked for.
+//
+// Advances follow Skia's FreeType and Fontations backends. With linear metrics (Font.SetLinearMetrics) a hinted glyph
+// keeps its design advance at the requested size, so layout is exactly what it is unhinted. Without them, which is the
+// default, its advance is the one the hinter reports, rounded to a whole pixel (hintedAdvance). The two differ most
+// for a font that asks for whole sizes, as nearly all hinted fonts do: at 12.5 pixels its glyphs are fitted for 13, and
+// only the hinted advance is spaced for 13 too.
 
 // HintingStyle selects the ClearType behaviors HintingFull runs a font's instructions with, to match a platform's
 // native text.
@@ -87,8 +95,13 @@ func clearTypeForHinting() tthint.ClearType {
 
 // maxHintInstances bounds a generation of the per-typeface cache of prepared sizes, so that animating a font size
 // cannot grow it without limit. A working set of sizes just over the bound must not be forgotten whole, since each miss
-// runs the font's setup programs again.
-const maxHintInstances = 128
+// runs the font's setup programs again. What subpixel text keeps using a size depends on the surface: on a horizontally
+// striped display measuring and drawing share the LCD target, one entry a size, so the bound is 256 sizes; where LCD is
+// refused (a layer, a surface without LCD geometry) or the stripes are vertical, drawing uses a second target, so it is
+// 128. Measuring text of a font whose setup asks about the target, as many shipped fonts' does, prepares grayscale too
+// the first time (strike.hintedBounds), and bounding runs of it vertical LCD as well (strike.hintedInk), up to three a
+// size, but keeps what it needs from them with the LCD boxes, so those entries age out unless drawing uses them.
+const maxHintInstances = 256
 
 // maxHintInstanceBytes bounds what a generation of the prepared sizes holds, which the font's maxp and cvt tables
 // decide (tthint.Instance.Bytes): a few kilobytes a size for a shipped font, so that the count is the bound, and
@@ -101,10 +114,12 @@ type hintKey struct {
 	target   tthint.Target
 }
 
-// maxHintedBoxes bounds a generation of the control boxes remembered for a typeface, over all its sizes and targets:
-// text whose distinct glyphs, counted once for each size and target they are drawn at, are more than that (CJK at a
-// few sizes, say) goes round on every layout. An entry is a few tens of bytes, so a typeface's boxes stay within a few
-// megabytes.
+// maxHintedBoxes bounds a generation of the control boxes remembered for a typeface, over all its sizes and targets,
+// and of the lanes: text whose distinct glyphs, counted once for each size and target they are drawn at, are more than
+// that (CJK at a few sizes, say) goes round on every layout. Measuring subpixel text counts once a size, its ink for
+// the other targets kept with its LCD box; drawing it for another target, where LCD is refused or on a vertically
+// striped display, counts again for that target. An entry is a few tens of bytes, so a typeface's boxes stay within a
+// few megabytes.
 const maxHintedBoxes = 16384
 
 // glyphShards is how many locks a typeface's per-glyph caches are split over, so that goroutines measuring text
@@ -119,8 +134,8 @@ type glyphKey struct {
 
 // typefaceHinting is a Typeface's hinting state: the font's tables, read on first use, the sizes prepared so far, and
 // the control boxes of the glyphs hinted so far. The boxes are kept here, not with a strike, because the LCD lane has a
-// strike per text color: all of them want the same boxes. Keeping them for the typeface rather than for each size
-// bounds them however many sizes are used.
+// strike per text color and measuring has none: all of them want the same boxes. Keeping them for the typeface rather
+// than for each size bounds them however many sizes are used.
 type typefaceHinting struct {
 	font   *tthint.Font
 	sizes  generations[hintKey, *hintedSize]
@@ -131,8 +146,11 @@ type typefaceHinting struct {
 
 // glyphShard is a share of a typeface's per-glyph caches, under its own lock.
 type glyphShard struct {
-	boxes generations[glyphKey, hintedBox]
-	mu    sync.Mutex
+	boxes generations[glyphKey, hintedGlyph]
+	// outlineLane remembers, for a typeface with color or bitmap glyphs, whether a glyph is drawn through the outline
+	// lane at a size, which takes drawing's metrics to learn (strike.drawnAsOutline).
+	outlineLane generations[glyphKey, bool]
+	mu          sync.Mutex
 }
 
 // perShardLimit is what a generation of a share of the per-glyph caches holds.
@@ -155,20 +173,31 @@ type hintedSize struct {
 	key      hintKey
 }
 
-// hintedBox is the control box of a hinted outline in 26.6 pixels, y up. hinted is false for a glyph that is not
-// hinted: one with no outline, or one the font describes wrongly.
+// hintedBox is what is kept of a hinted glyph: the control box of its outline and its advance, in 26.6 pixels, y up.
+// loaded is false for a glyph the font describes wrongly, which has neither. hinted is false for that glyph and for
+// one with no outline, which has an advance and no box.
 type hintedBox struct {
 	xMin, yMin, xMax, yMax int32
+	advance                int32
+	loaded                 bool
 	hinted                 bool
+	// queries are what the glyph's programs asked about the target (tthint.Outline.Queries).
+	queries tthint.TargetQueries
 }
 
-// boxOf returns the control box of an outline, which may be nil or empty for a glyph that is not hinted.
+// boxOf returns the box and advance of an outline, which is nil for a glyph the font describes wrongly.
 func boxOf(outline *tthint.Outline) hintedBox {
-	if outline == nil || len(outline.Points) == 0 {
+	if outline == nil {
 		return hintedBox{}
 	}
+	if len(outline.Points) == 0 {
+		return hintedBox{advance: outline.Advance, loaded: true, queries: outline.Queries}
+	}
 	first := outline.Points[0]
-	box := hintedBox{xMin: first.X, yMin: first.Y, xMax: first.X, yMax: first.Y, hinted: true}
+	box := hintedBox{
+		xMin: first.X, yMin: first.Y, xMax: first.X, yMax: first.Y,
+		advance: outline.Advance, loaded: true, hinted: true, queries: outline.Queries,
+	}
 	for _, p := range outline.Points[1:] {
 		box.xMin = min(box.xMin, p.X)
 		box.xMax = max(box.xMax, p.X)
@@ -176,6 +205,29 @@ func boxOf(outline *tthint.Outline) hintedBox {
 		box.yMax = max(box.yMax, p.Y)
 	}
 	return box
+}
+
+// hintedAdvance returns the advance to use in place of the linear one, in pixels, and whether there is one: the
+// hinter's, rounded to a whole pixel as FreeType rounds a hinted advance and as Skia rounds Skrifa's. One that rounds
+// to nothing is used too, as FreeType reports it. Skia's Fontations backend keeps the linear advance then, to work
+// around Skrifa reporting none for a glyph without contours, which this hinter does not do.
+func (b hintedBox) hintedAdvance() (advance float32, ok bool) {
+	if !b.loaded {
+		return 0, false
+	}
+	return float32((b.advance + 32) >> 6), true
+}
+
+// hintedGlyph is what is kept of a glyph at a prepared size: its box and, for a size prepared for LCD, once asked for,
+// the ink it has where it is drawn for each other target at the same size (otherTargets, strike.lcdInk), in pixels
+// with y down. otherKnown is the set of targets whose ink is known. sameForGrayscale, once known, is whether the glyph
+// is hinted to the same points for grayscale (strike.grayscalePath).
+type hintedGlyph struct {
+	box                   hintedBox
+	other                 [len(otherTargets)]geom.Rect
+	otherKnown            uint8
+	sameForGrayscale      bool
+	sameForGrayscaleKnown bool
 }
 
 // rect converts the box to pixels with y down.
@@ -204,11 +256,89 @@ func cachedGlyph[V any](h *hintedSize, pick func(*glyphShard) *generations[glyph
 	return v
 }
 
-func pickBoxes(shard *glyphShard) *generations[glyphKey, hintedBox] { return &shard.boxes }
+func pickBoxes(shard *glyphShard) *generations[glyphKey, hintedGlyph] { return &shard.boxes }
 
-// box returns gid's control box, computing it the first time it is asked for.
+func pickOutlineLane(shard *glyphShard) *generations[glyphKey, bool] { return &shard.outlineLane }
+
+// box returns gid's control box and advance, computing it the first time it is asked for.
 func (h *hintedSize) box(gid uint16, compute func() hintedBox) hintedBox {
-	return cachedGlyph(h, pickBoxes, gid, compute)
+	return cachedGlyph(h, pickBoxes, gid, func() hintedGlyph { return hintedGlyph{box: compute()} }).box
+}
+
+// drawnAsOutline returns whether gid is drawn through the outline lane at this size, computing it the first time it is
+// asked for.
+func (h *hintedSize) drawnAsOutline(gid uint16, compute func() bool) bool {
+	return cachedGlyph(h, pickOutlineLane, gid, compute)
+}
+
+// measuredBox returns gid's control box and advance for a caller with no scaler context of its own to hint with.
+func (h *hintedSize) measuredBox(gid uint16) hintedBox {
+	return h.box(gid, func() hintedBox { return h.hintBox(gid) })
+}
+
+// hintBox hints gid and returns its control box and advance, uncached.
+func (h *hintedSize) hintBox(gid uint16) hintedBox {
+	outline, _ := hintOutlinePool.Get().(*tthint.Outline)
+	defer hintOutlinePool.Put(outline)
+	if !h.instance.Outline(gid, outline) {
+		return hintedBox{}
+	}
+	return boxOf(outline)
+}
+
+// inkBoxes returns gid's control box at this size and the union of the ink other computes from that box for each of
+// the other targets in mask (otherTargets), which is kept with the box so that a glyph's ink for each target is
+// computed once.
+func (h *hintedSize) inkBoxes(gid uint16, mask uint8, other func(box hintedBox, target int) geom.Rect) (
+	box hintedBox, otherInk geom.Rect,
+) {
+	g := cachedGlyph(h, pickBoxes, gid, func() hintedGlyph { return hintedGlyph{box: h.hintBox(gid)} })
+	if missing := mask &^ g.otherKnown; missing != 0 {
+		for j := range g.other {
+			if missing&(1<<j) != 0 {
+				g.other[j] = other(g.box, j)
+			}
+		}
+		g.otherKnown |= missing
+		h.putGlyph(gid, g)
+	}
+	for j, r := range g.other {
+		if mask&(1<<j) != 0 {
+			otherInk.Join(r)
+		}
+	}
+	return g.box, otherInk
+}
+
+// sameForGrayscale reports whether gid is hinted to the same points for grayscale as at this size, which is prepared
+// for LCD, computing it the first time it is asked for.
+func (h *hintedSize) sameForGrayscale(gid uint16, compute func() bool) bool {
+	g := cachedGlyph(h, pickBoxes, gid, func() hintedGlyph { return hintedGlyph{box: h.hintBox(gid)} })
+	if !g.sameForGrayscaleKnown {
+		g.sameForGrayscale, g.sameForGrayscaleKnown = compute(), true
+		h.putGlyph(gid, g)
+	}
+	return g.sameForGrayscale
+}
+
+// putGlyph keeps what is known of gid at this size.
+func (h *hintedSize) putGlyph(gid uint16, g hintedGlyph) {
+	key := glyphKey{size: h.key, gid: gid}
+	shard := h.owner.shard(key)
+	shard.mu.Lock()
+	shard.boxes.put(key, g, perShardLimit)
+	shard.mu.Unlock()
+}
+
+// measuredOutline hints gid into outline for a caller with no scaler context of its own, false for a glyph the font
+// describes wrongly.
+//
+// Unlike the control box (measuredBox), the outline is not kept: each measurement of stroked or path-effect text hints
+// the glyph again. Keeping it would cost an outline per glyph and size for every typeface measured that way, for text
+// that is rarely measured repeatedly; styled measurement is not a path this package optimizes, and the unhinted lane
+// rebuilds its outline on every measurement as well.
+func (h *hintedSize) measuredOutline(gid uint16, outline *tthint.Outline) bool {
+	return h.instance.Outline(gid, outline)
 }
 
 // hintFont returns what the typeface offers for hinting, or nil if it cannot be hinted.
@@ -310,6 +440,25 @@ func sfntTables(data []byte, index int) func(tag string) []byte {
 	return func(tag string) []byte { return tables[tag] }
 }
 
+// HintsOutlines reports whether f's outline glyphs are drawn hinted wherever drawing hints at all (an upright uniform
+// scale): under HintingFull, for a TrueType typeface whose instructions are run. Hinting can move ink past the
+// typeface's bounds (GetFontBounds), so a caller that bounds text by those must bound such a font's glyphs by their own
+// measured bounds too.
+func HintsOutlines(f *Font) bool { return f.hinting == HintingFull && f.typeface.hintFont() != nil }
+
+// HintedInkBounds returns the union of the bounds of the ink of those of f's glyphs that are drawn hinted, filled, at
+// the font's size, each offset by its position: empty if there are none. That is their measured bounds and, for
+// subpixel text, wherever drawing it for grayscale (where LCD is refused) or for vertical LCD puts them. It is what a
+// caller that bounds text by GetFontBounds joins to them (see HintsOutlines), at the cost of a cached lookup per glyph
+// once the glyphs have been measured.
+func HintedInkBounds(f *Font, glyphs []uint16, positions []geom.Point) geom.Rect {
+	if !HintsOutlines(f) {
+		return geom.Rect{}
+	}
+	st, _ := makeCanonicalized(f, nil)
+	return st.hintedInk(glyphs, positions)
+}
+
 // hinterFor returns the prepared size a context hints with, or nil if it draws unhinted outlines.
 func hinterFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hintedSize {
 	if rec.Flags&recFlagHinted == 0 {
@@ -374,15 +523,15 @@ func (c *ScalerContext) hinter() *hintedSize {
 	return size
 }
 
-// hintedOutline returns gid's hinted outline, or nil if the glyph is not hinted: the glyph has no outline, or the font
-// describes it wrongly. The caller holds c.outlines.mu, and until it lets go the outline is its to read.
+// hintedOutline returns gid's hinted outline, which has no points if the glyph has no outline, or nil if the font
+// describes the glyph wrongly. The caller holds c.outlines.mu, and until it lets go the outline is its to read.
 func (c *ScalerContext) hintedOutline(gid uint16) *tthint.Outline {
 	pending := &c.outlines
 	if outline, ok := pending.outlines[gid]; ok {
 		return outline
 	}
 	outline, _ := hintOutlinePool.Get().(*tthint.Outline)
-	if h := c.hinter(); h == nil || !h.instance.Outline(gid, outline) || len(outline.Points) == 0 {
+	if h := c.hinter(); h == nil || !h.instance.Outline(gid, outline) {
 		hintOutlinePool.Put(outline)
 		outline = nil
 	}
@@ -412,6 +561,17 @@ func (c *ScalerContext) releaseHintedOutline(gid uint16) {
 	}
 }
 
+// hintedBox returns gid's control box and advance, the zero value if the context does not hint.
+func (c *ScalerContext) hintedBox(gid uint16) hintedBox {
+	hinter := c.hinter()
+	if hinter == nil {
+		return hintedBox{}
+	}
+	c.outlines.mu.Lock()
+	defer c.outlines.mu.Unlock()
+	return hinter.box(gid, func() hintedBox { return boxOf(c.hintedOutline(gid)) })
+}
+
 // hintedPoint converts a hinted point, in 26.6 pixels with y up, to device space.
 func hintedPoint(p tthint.Point) geom.Point {
 	return geom.Pt(float32(p.X)/64, -float32(p.Y)/64)
@@ -425,8 +585,12 @@ func (c *ScalerContext) hintedPath(gid uint16) *path.Path {
 	c.outlines.mu.Lock()
 	defer c.outlines.mu.Unlock()
 	defer c.releaseHintedOutline(gid)
-	outline := c.hintedOutline(gid)
-	if outline == nil {
+	return hintedOutlinePath(c.hintedOutline(gid))
+}
+
+// hintedOutlinePath builds the path of a hinted outline, or returns nil if there is none or it has no points.
+func hintedOutlinePath(outline *tthint.Outline) *path.Path {
+	if outline == nil || len(outline.Points) == 0 {
 		return nil
 	}
 	p := path.New()
@@ -490,13 +654,7 @@ func appendQuadraticContour(p *path.Path, points []tthint.Point, onCurve []bool)
 // hintedBounds returns the control box of gid's hinted outline in device space, ok false if the glyph is not hinted.
 // Hinting moves edges by up to a pixel, so the design extents would clip the mask.
 func (c *ScalerContext) hintedBounds(gid uint16) (bounds geom.Rect, ok bool) {
-	hinter := c.hinter()
-	if hinter == nil {
-		return geom.Rect{}, false
-	}
-	c.outlines.mu.Lock()
-	box := hinter.box(gid, func() hintedBox { return boxOf(c.hintedOutline(gid)) })
-	c.outlines.mu.Unlock()
+	box := c.hintedBox(gid)
 	if !box.hinted {
 		return geom.Rect{}, false
 	}

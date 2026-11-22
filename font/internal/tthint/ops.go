@@ -674,6 +674,12 @@ func (e *engine) opGETINFO() {
 	}
 	// Font variations (selector bit 3, result bit 10) are never reported: see the package comment.
 	if gs.target.isSmooth() {
+		if selector&(1<<8) != 0 {
+			e.queries |= QueriedVerticalLCD
+		}
+		if selector&(1<<12) != 0 {
+			e.queries |= QueriedGrayscaleClearType
+		}
 		// Subpixel hinting, i.e. ClearType enabled (selector bit 6, result bit 13). Always.
 		if selector&(1<<6) != 0 {
 			result |= 1 << 13

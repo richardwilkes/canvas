@@ -10,6 +10,7 @@
 package textblob
 
 import (
+	"encoding/binary"
 	"os"
 	"testing"
 
@@ -473,5 +474,173 @@ func TestReleaseGlyphRunBuilderClearsRuns(t *testing.T) {
 	}
 	if cap(b.runs) != capBefore {
 		t.Errorf("run scratch reallocated on reuse: capacity %d, want %d", cap(b.runs), capBefore)
+	}
+}
+
+// TestHintedInkWithinSourceBounds checks that the bounds of a glyph run and of a blob hold the ink of hinted glyphs,
+// which can lie past the font's design bounds: the test font's 'A' is hinted 400 units above them.
+func TestHintedInkWithinSourceBounds(t *testing.T) {
+	data, err := os.ReadFile("../font/testdata/hinted.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf, err := font.NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := font.NewFont(tf, 12, 1, 0)
+	f.SetHinting(font.HintingFull)
+	if !font.HintsOutlines(f) {
+		t.Fatal("the test font is not hinted")
+	}
+	glyphs := glyphsFor(f, "AA")
+	var ink [1]geom.Rect
+	f.GlyphBounds(glyphs[:1], ink[:])
+	if fontBounds := font.GetFontBounds(f); ink[0].Top >= fontBounds.Top {
+		t.Fatalf("hinted ink %v within the font's bounds %v, so nothing is tested", ink[0], fontBounds)
+	}
+	positions := []geom.Point{{X: 3, Y: 20}, {X: 15, Y: 35}}
+	runBounds := glyphRunSourceBounds(f, nil, glyphs, positions)
+	b := NewBuilder()
+	buf := b.AllocRunPos(f, len(glyphs), nil)
+	copy(buf.Glyphs, glyphs)
+	copy(buf.Pos, []float32{3, 20, 15, 35})
+	blobBounds := b.Make().Bounds()
+	for i, p := range positions {
+		at := ink[0].Offset(p.X, p.Y)
+		for name, bounds := range map[string]geom.Rect{"run": runBounds, "blob": blobBounds} {
+			if at.Left < bounds.Left || at.Top < bounds.Top || at.Right > bounds.Right || at.Bottom > bounds.Bottom {
+				t.Errorf("glyph %d: ink %v outside the %s bounds %v", i, at, name, bounds)
+			}
+		}
+	}
+}
+
+// patchedHintedFont returns testdata's hinted.ttf at 12 pixels, hinted, with its control value 0, which the program of
+// 'A' moves the glyph's top to, set to 100 units, below the top of the outline at 500, so that drawing the glyph
+// unhinted puts ink where its hinted bounds do not reach; and, if emptyBounds is set, with no bounding box in its head
+// table.
+func patchedHintedFont(t *testing.T, emptyBounds bool) *font.Font {
+	t.Helper()
+	data, err := os.ReadFile("../font/testdata/hinted.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := func(tag string) []byte {
+		for i := range int(binary.BigEndian.Uint16(data[4:])) {
+			record := data[12+16*i:]
+			if string(record[:4]) == tag {
+				offset := binary.BigEndian.Uint32(record[8:])
+				return data[offset : offset+binary.BigEndian.Uint32(record[12:])]
+			}
+		}
+		t.Fatalf("no %q table", tag)
+		return nil
+	}
+	binary.BigEndian.PutUint16(table("cvt "), 100)
+	if emptyBounds {
+		clear(table("head")[36:44])
+	}
+	tf, err := font.NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := font.NewFont(tf, 12, 1, 0)
+	f.SetHinting(font.HintingFull)
+	if !font.HintsOutlines(f) || font.GetFontBounds(f).IsEmpty() != emptyBounds {
+		t.Fatal("the patched font is not what the test needs")
+	}
+	return f
+}
+
+// TestUnhintedInkWithinHintedRunBounds checks that the bounds of runs of a hinted font hold the ink of its glyphs drawn
+// unhinted, as they are wherever drawing does not hint (a hairline paint, a size drawn as paths, a matrix that is not an
+// upright uniform scale, a target the font cannot be hinted for): the font's bounds at each position for a run with
+// default positioning, which is bounded by measuring it, and the glyphs' own unhinted bounds for a font whose bounds
+// are empty.
+func TestUnhintedInkWithinHintedRunBounds(t *testing.T) {
+	for _, emptyBounds := range []bool{false, true} {
+		f := patchedHintedFont(t, emptyBounds)
+		unhinted := *f
+		unhinted.SetHinting(font.HintingNormal)
+		glyphs := glyphsFor(f, "AA")
+		var hinted, ink [1]geom.Rect
+		f.GlyphBounds(glyphs[:1], hinted[:])
+		unhinted.GlyphBounds(glyphs[:1], ink[:])
+		if ink[0].Top >= hinted[0].Top-1 {
+			t.Fatalf("unhinted ink %v within the hinted bounds %v outset by the pixel the run bounds add: nothing is "+
+				"tested", ink[0], hinted[0])
+		}
+		var positions [2]geom.Point
+		f.GetPos(glyphs, positions[:], geom.Pt(3, 20))
+		b := NewBuilder()
+		buf := b.AllocRun(f, len(glyphs), 3, 20, nil)
+		copy(buf.Glyphs, glyphs)
+		bounds := map[string]geom.Rect{"default-positioned blob": b.Make().Bounds()}
+		buf = b.AllocRunPos(f, len(glyphs), nil)
+		copy(buf.Glyphs, glyphs)
+		copy(buf.Pos, []float32{positions[0].X, positions[0].Y, positions[1].X, positions[1].Y})
+		bounds["positioned blob"] = b.Make().Bounds()
+		hairline := &stroke.PaintSpec{Style: stroke.PaintStyleStroke}
+		bounds["hairline run"] = glyphRunSourceBounds(f, hairline, glyphs, positions[:])
+		for i, p := range positions {
+			at := ink[0].Offset(p.X, p.Y)
+			for name, r := range bounds {
+				if at.Left < r.Left || at.Top < r.Top || at.Right > r.Right || at.Bottom > r.Bottom {
+					t.Errorf("empty font bounds %v, glyph %d: unhinted ink %v outside the %s bounds %v", emptyBounds, i,
+						at, name, r)
+				}
+			}
+		}
+	}
+}
+
+// TestGrayscaleHintedInkWithinSubpixelSourceBounds checks that the bounds of a glyph run and of a blob of subpixel
+// text hold the ink of its glyphs hinted for grayscale too, as they are drawn wherever LCD is refused: the test font's
+// 'B' is hinted past the font's bounds for grayscale alone.
+func TestGrayscaleHintedInkWithinSubpixelSourceBounds(t *testing.T) {
+	data, err := os.ReadFile("../font/testdata/hinted.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf, err := font.NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFont := func(edging font.Edging) *font.Font {
+		f := font.NewFont(tf, 12, 1, 0)
+		f.SetHinting(font.HintingFull)
+		f.SetEdging(edging)
+		return f
+	}
+	f, grayscale := newFont(font.EdgingSubpixelAntiAlias), newFont(font.EdgingAntiAlias)
+	glyphs := glyphsFor(f, "BB")
+	var ink [1]geom.Rect
+	grayscale.GlyphBounds(glyphs[:1], ink[:])
+	if fontBounds := font.GetFontBounds(f); ink[0].Top >= fontBounds.Top {
+		t.Fatalf("ink hinted for grayscale %v against the font's bounds %v: nothing is tested", ink[0], fontBounds)
+	}
+	positions := []geom.Point{{X: 3, Y: 20}, {X: 15, Y: 35}}
+	runBounds := glyphRunSourceBounds(f, nil, glyphs, positions)
+	b := NewBuilder()
+	buf := b.AllocRunPos(f, len(glyphs), nil)
+	copy(buf.Glyphs, glyphs)
+	copy(buf.Pos, []float32{3, 20, 15, 35})
+	blobBounds := b.Make().Bounds()
+	// A run with default positioning is bounded by measuring it.
+	buf = b.AllocRun(f, len(glyphs), 3, 20, nil)
+	copy(buf.Glyphs, glyphs)
+	defaultBounds := b.Make().Bounds()
+	for i, p := range positions {
+		at := ink[0].Offset(p.X, p.Y)
+		bounds := map[string]geom.Rect{"run": runBounds, "blob": blobBounds}
+		if i == 0 {
+			bounds["default-positioned blob"] = defaultBounds
+		}
+		for name, bounds := range bounds {
+			if at.Left < bounds.Left || at.Top < bounds.Top || at.Right > bounds.Right || at.Bottom > bounds.Bottom {
+				t.Errorf("glyph %d: grayscale ink %v outside the %s bounds %v", i, at, name, bounds)
+			}
+		}
 	}
 }

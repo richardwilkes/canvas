@@ -434,6 +434,22 @@ func TestImageFilterLayerHoldsStyledDraw(t *testing.T) {
 	}
 }
 
+// TestImageFilterLayerHoldsInverseFill checks that an inverse-filled path under an image filter draws everywhere
+// outside the path, as Skia gives its layer no bounds, rather than only inside the path's box.
+func TestImageFilterLayerHoldsInverseFill(t *testing.T) {
+	draw := func(filter filtercore.Filter) *raster.Pixmap {
+		c, pix := newWhiteCanvasWH(100, 100)
+		p := path.New().AddCircle(50, 50, 20, geom.DirectionCW)
+		p.SetFillType(path.FillInverseWinding)
+		paint := NewPaint()
+		paint.Color = colorcore.Color(0xFF000000)
+		paint.ImageFilter = filter
+		c.DrawPath(p, paint)
+		return pix
+	}
+	pixmapsEqual(t, draw(imagefilter.Offset(0, 0, nil, nil)), draw(nil), "under an identity image filter")
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // layers
 

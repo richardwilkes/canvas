@@ -24,16 +24,12 @@
 //     broken program still renders.
 //   - Popping an empty stack yields a zero for each missing operand alone, and the instructions that repeat under
 //     SLOOP run their full count on those zeros.
-//   - The font program runs at the size being prepared, and each glyph program of a composite starts from the state
-//     the control value program left, not from what an earlier component did to it.
-//   - Limits and repairs FreeType applies while loading are absent: the floor on function definitions, the cap on the
-//     twilight zone, the loop budget tied to the glyph count, the mending of an unordered loca table.
-//   - The vertical phantom points come from the OS/2 typographic metrics, and a scaled component offset is measured
-//     with an approximate vector length.
-//   - A few instructions differ on valid programs: MSIRP into the twilight zone sets the point's current position from
-//     the reference point where FreeType sets its original one, SDPVTL rotates the projection vector even when the two
-//     points coincide in the original outline, AA takes nothing off the stack, and ODD and EVEN test the integer bit
-//     alone, as FreeType itself now does (it masked the fraction in too, through 2.13.2).
+//   - The font program runs at the size being prepared.
+//   - Limits FreeType applies while running are absent: the cap on the twilight zone, and the loop budget tied to the
+//     glyph count.
+//   - The vertical phantom points come from the OS/2 typographic metrics.
+//   - ODD and EVEN test the integer bit alone, as FreeType itself now does (it masked the fraction in too, through
+//     2.13.3).
 //
 // Instructions that move points horizontally are ignored ("backward compatibility" in the interpreter's terms), because
 // subpixel rendering resolves horizontal detail better than rounding to whole pixels does, so hinting changes where
@@ -70,6 +66,41 @@
 //     horizontal LCD alone; it lacks 2.15.0's arithmetic of moves, which leaves a point untouched when the freedom
 //     vector is nearly perpendicular to the projection vector (2.14 began it, for fewer vectors); and it scales
 //     control values and runs IP as 2.13 does. It differed from 2.15.0 in 49,007 loads.
+//
+// Some things here are not Skrifa's. These are things Skrifa does differently from every FreeType version for valid
+// fonts, and they follow FreeType until Skrifa does, because what this package imitates is Skia's FreeType backend,
+// which draws the text of the platforms it stands in for, rather than Skrifa itself:
+//
+//   - MSIRP into the twilight zone starts the point from the reference point's original position. Skrifa leaves the
+//     point's original position where it was (opMSIRP).
+//   - SDPVTL on two points that coincide in the original outline sets both vectors without the rotation. Skrifa still
+//     rotates the projection vector (dispatch).
+//   - AA takes its operand off the stack. Skrifa leaves it there (dispatch).
+//   - A component's scaled offset is scaled by the true length of the transform's columns. Skrifa uses an approximation
+//     that is short for a rotated component (hypot16).
+//   - A control value program that sets bit 1 of the instruction control flags as well as bit 2 leaves glyphs in
+//     backward compatibility mode, and the loader treats them so (hdmx, phantom points): FreeType decides the mode
+//     from the default state then. Skrifa's loader reads bit 2 as the program left it (glyphBackwardCompatibility).
+//   - What a glyph program writes to the control values, the storage and the twilight zone, and the backward
+//     compatibility mode it leaves, are seen by the programs that run after it for the same glyph, a composite's
+//     other components and its own, as FreeType keeps one copy of each for a glyph load. ttfautohint's composites
+//     depend on it. Skrifa starts every program from the control value program's state (Instance.hint).
+//   - A composite's own instructions are read when its last component says it has them. read-fonts reads them when
+//     any component does (parseCompositeGlyph).
+//   - A composite whose components have no points, a space built from another, runs no program of its own and keeps
+//     its phantom points as they were scaled. Skrifa runs the program, with the phantom points rounded (loadComposite).
+//
+// Some are repairs FreeType makes to fonts in circulation, which cost nothing to make here: room for at least 64
+// function definitions, and on the stack half as much again as the font declares, at least 128 (NewFont); any nonzero
+// loca format read as long, a loca table that is out of order or overruns glyf mended, and a glyph record with no
+// contours read as an empty glyph (NewFont, glyphData, load); and IP with rp2 out of range moving its points as if it
+// had none to scale by, where Skrifa skips it (opIP).
+//
+// And some guard against fonts that are damaged or hostile. The budget of a run counts the work of its instructions
+// and not only their number, along with the copies a glyph program needs, and the programs of a glyph's components
+// share one (charge). A glyph has no more contours
+// than it may have points (loadSimple). A component placed by matching points may only name points that have been
+// loaded (loadComposite). And a size that rounds to zero, or whose scale does not fit, is refused (NewInstance).
 //
 // Variable fonts are not handled: a Font reports HasVariations and the caller is expected not to hint an instance
 // away from the default.

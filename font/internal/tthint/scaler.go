@@ -9,6 +9,8 @@
 
 package tthint
 
+import "math"
+
 const phantomPointCount = 4
 
 // Outline is a hinted glyph outline.
@@ -41,6 +43,9 @@ func (in *Instance) Outline(gid uint16, dst *Outline) bool {
 	defer in.putScratch(s)
 	sc := scaler{in: in, s: s}
 	s.contours = s.contours[:0]
+	s.work = 0
+	s.cvtWritten, s.storageWritten, s.twilightCopied = false, false, false
+	s.mode = loadModeUnset
 	if !sc.load(int(gid), 0) {
 		return false
 	}
@@ -95,6 +100,11 @@ func (sc *scaler) load(gid, depth int) bool {
 			return false
 		}
 	}
+	empty := len(data) == 0 || header.contours == 0
+	if empty {
+		// An empty glyph has no bounds either, whatever its header says, as in FreeType.
+		header.xMin = 0
+	}
 	// The phantom points: the horizontal origin and advance, then the vertical ones, in font units for now.
 	advance, lsb := f.hMetrics(gid)
 	ascent, descent := int32(f.typoAscender), int32(f.typoDescender)
@@ -103,7 +113,9 @@ func (sc *scaler) load(gid, depth int) bool {
 	sc.phantom[2] = Point{Y: ascent}
 	sc.phantom[3] = Point{Y: ascent - (ascent - descent)}
 	switch {
-	case len(data) == 0:
+	case empty:
+		// A record that declares no contours is an empty glyph, as in FreeType, whatever else it holds. Skrifa reads
+		// one as a simple glyph, and gives up one that stops at its header, along with every composite that uses it.
 		for i := range sc.phantom {
 			sc.phantom[i] = sc.scalePoint(sc.phantom[i])
 		}
@@ -124,7 +136,8 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 	pointCount := len(glyph.points)
 	pointsStart := sc.points
 	pointsEnd := pointsStart + pointCount + phantomPointCount
-	if pointsEnd > maxOutlinePoints {
+	// Contours may share an end point, so the points do not bound them.
+	if pointsEnd > maxOutlinePoints || sc.contours+len(glyph.endPts) > maxOutlinePoints {
 		return false
 	}
 	sc.reserve(pointsEnd)
@@ -161,7 +174,7 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 		if sc.in.hint(s, unscaled, s.original, scaled, flags, contours, glyph.instructions, false) {
 			copy(sc.phantom[:], scaled[pointCount:])
 		}
-	} else if !sc.in.backwardCompatibility() {
+	} else if !sc.in.loadBackwardCompatibility(sc.s) {
 		for i, p := range scaled[pointCount:] {
 			sc.phantom[i] = Point{X: round26(p.X), Y: round26(p.Y)}
 		}
@@ -177,14 +190,11 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 // componentScale widens a 2.14 transform term to 16.16.
 func componentScale(v int16) int32 { return int32(v) * 4 }
 
-// hypot16 approximates the length of a 16.16 vector, the way Skrifa measures a component's transform to scale its
-// offset.
+// hypot16 returns the length of a 16.16 vector, which is what a component's offset is scaled by when the font asks for
+// that. FreeType measures it this way. Skrifa uses an older approximation, the longer side plus three eighths of the
+// shorter, which is 3% short for a component turned 45 degrees: half a pixel on an offset of 1000 units at 32 ppem.
 func hypot16(a, b int32) int32 {
-	a, b = abs32(a), abs32(b)
-	if a > b {
-		return a + ((3 * b) >> 3)
-	}
-	return b + ((3 * a) >> 3)
+	return int32(math.Round(math.Hypot(float64(a), float64(b))))
 }
 
 func (sc *scaler) loadComposite(body []byte, depth int) bool {
@@ -241,11 +251,14 @@ func (sc *scaler) loadComposite(body []byte, depth int) bool {
 				}
 				offset.Y = round26(offset.Y)
 			}
-		} else {
-			// The component is placed by making one of its points coincide with one already in the composite.
+		} else if endPoint != startPoint {
+			// The component is placed by making one of its points coincide with one of the composite's, which as in
+			// Skrifa may be one of its own. Both are looked up among the points loaded so far: Skrifa bounds them by
+			// its whole buffer, which lets an index that is out of range read whatever an earlier glyph left there. A
+			// component with no points has nothing to place.
 			base := pointBase + int(c.arg1)
 			comp := startPoint + int(c.arg2)
-			if base >= len(s.scaled) || comp >= len(s.scaled) {
+			if base >= endPoint || comp >= endPoint {
 				return false
 			}
 			offset = Point{X: s.scaled[base].X - s.scaled[comp].X, Y: s.scaled[base].Y - s.scaled[comp].Y}
@@ -257,7 +270,9 @@ func (sc *scaler) loadComposite(body []byte, depth int) bool {
 			}
 		}
 	}
-	if len(instructions) == 0 {
+	// A composite whose components have no points runs no program of its own, and keeps its phantom points as they
+	// are, as in FreeType. Skrifa runs it.
+	if len(instructions) == 0 || sc.points == pointBase {
 		return true
 	}
 	// The composite's own program sees all of its components' points as one glyph, already scaled, so the "unscaled"

@@ -165,6 +165,21 @@ type retainedState struct {
 	ppem              int32
 }
 
+// glyphBackwardCompatibility reports whether a glyph program that starts from this state runs in backward
+// compatibility mode, as engine.reset sets it up: a font that needs its instructions for correct contours, and
+// TargetMono, run without it; otherwise bit 2 of the instruction control flags turns it off, unless bit 1 sends the
+// program back to the default state first, whose flags are clear. Every FreeType version decides the mode from that
+// default state; Skrifa reads bit 2 as the control value program left it, so for a font that sets both bits its loader
+// and its interpreter disagree. The versions differ in what the glyph programs then start from: Skrifa, FreeType from
+// 2.14.0 and this package the default state (engine.reset), FreeType 2.13 the control value program's, whatever bit 1
+// says.
+func (r *retainedState) glyphBackwardCompatibility(hintReliant bool) bool {
+	if hintReliant || !r.target.isSmooth() {
+		return false
+	}
+	return r.instructControl&2 != 0 || r.instructControl&4 == 0
+}
+
 func newRetainedState(scale, ppem int32, target Target) retainedState {
 	return retainedState{
 		autoFlip: true,

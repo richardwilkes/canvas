@@ -175,3 +175,19 @@ func TestHintReliantFontRunsWithoutBackwardCompatibility(t *testing.T) {
 		t.Errorf("only %d of %d glyphs were hinted horizontally", movedX, plain.numGlyphs)
 	}
 }
+
+// TestNameRecordOutsideTheTableIsDropped checks that a record whose string lies past the end of the table does not
+// hide a valid one that would otherwise have lost to it.
+func TestNameRecordOutsideTheTableIsDropped(t *testing.T) {
+	table := nameTable(
+		testNameRecord{text: "MingLiU", platform: 1, name: 1},
+		testNameRecord{text: "Other", platform: 3, encoding: 1, language: 0x409, name: 1},
+	)
+	if got, _ := asciiName(table, 1); string(got) != "Other" {
+		t.Fatalf("got %q, want the Windows record while it is intact", got)
+	}
+	binary.BigEndian.PutUint16(table[6+12+10:], 0xFFF0) // the Windows record's offset
+	if got, _ := asciiName(table, 1); string(got) != "MingLiU" {
+		t.Errorf("got %q, want the Macintosh record", got)
+	}
+}

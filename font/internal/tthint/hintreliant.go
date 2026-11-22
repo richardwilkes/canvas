@@ -302,7 +302,8 @@ func asciiName(name []byte, id uint16) ([]byte, bool) {
 			length:   binary.BigEndian.Uint16(raw[8:]),
 			offset:   binary.BigEndian.Uint16(raw[10:]),
 		}
-		if record.length == 0 {
+		// A record whose string is not in the table is dropped before one is chosen, as FreeType drops it on loading.
+		if record.length == 0 || storage+int(record.offset)+int(record.length) > len(name) {
 			continue
 		}
 		switch record.platform {
@@ -338,11 +339,7 @@ func asciiName(name []byte, id uint16) ([]byte, bool) {
 		return nil, false
 	}
 	start := storage + int(record.offset)
-	end := start + int(record.length)
-	if end > len(name) {
-		return nil, false
-	}
-	data := name[start:end]
+	data := name[start : start+int(record.length)]
 	ascii := make([]byte, 0, len(data)/step)
 	for ; len(data) >= step; data = data[step:] {
 		code := uint16(data[0])

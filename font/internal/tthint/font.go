@@ -31,6 +31,9 @@ const (
 	compHaveTransformMask = compHaveScale | compHaveXYScale | compHaveTwoByTwo
 )
 
+// minFunctionDefs is the least number of function definitions there is room for, whatever the font declares.
+const minFunctionDefs = 64
+
 // Limits on what a glyph may ask for, so that a malformed font cannot make loading one unbounded.
 const (
 	maxRecursionDepth = 64
@@ -48,11 +51,11 @@ type Font struct {
 	cvt              []int16
 	numGlyphs        int
 	numHMetrics      int
+	maxStack         int
 	unitsPerEm       uint16
 	maxFunctionDefs  uint16
 	maxInstrDefs     uint16
 	maxTwilight      uint16
-	maxStack         uint16
 	maxInstructions  uint16
 	maxStorage       uint16
 	typoAscender     int16
@@ -89,19 +92,25 @@ func NewFont(table func(tag string) []byte) (*Font, error) {
 	}
 	// Bit 3 of the head flags asks for ppem to be rounded to an integer before scaling.
 	f.forceIntegerPPEM = binary.BigEndian.Uint16(head[16:])&(1<<3) != 0
-	f.longLoca = binary.BigEndian.Uint16(head[50:]) == 1
+	// Any format but zero means long offsets, as FreeType reads it. Skrifa takes only one for long.
+	f.longLoca = binary.BigEndian.Uint16(head[50:]) != 0
 	f.numGlyphs = int(binary.BigEndian.Uint16(maxp[4:]))
 	if len(maxp) >= 32 {
 		f.maxTwilight = binary.BigEndian.Uint16(maxp[16:])
 		f.maxStorage = binary.BigEndian.Uint16(maxp[18:])
-		f.maxFunctionDefs = binary.BigEndian.Uint16(maxp[20:])
+		// Fonts declare fewer functions than their font program defines, down to none (Keystrokes MT), and would not
+		// be hinted at all, so there is room for at least 64, as in FreeType. Skrifa takes the font's word.
+		f.maxFunctionDefs = max(binary.BigEndian.Uint16(maxp[20:]), minFunctionDefs)
 		f.maxInstrDefs = binary.BigEndian.Uint16(maxp[22:])
-		f.maxStack = binary.BigEndian.Uint16(maxp[24:])
+		f.maxStack = int(binary.BigEndian.Uint16(maxp[24:]))
 		f.maxInstructions = binary.BigEndian.Uint16(maxp[26:])
 	}
-	// Room for the four phantom points in the twilight zone, and slack on the stack, as FreeType allows.
+	// Room for the four phantom points in the twilight zone, as FreeType allows. The stack gets half as much again as
+	// the font declares, and at least 128 more, as from FreeType 2.14: fonts in circulation push more than they declare
+	// (a Rubik Italic whose control value program pushes 255 values against 153), and would not be hinted at all.
+	// Skrifa and FreeType 2.13 allow 32 more. No font that fits either runs differently with the other.
 	f.maxTwilight = uint16(min(int(f.maxTwilight)+4, 0xFFFF))
-	f.maxStack = uint16(min(int(f.maxStack)+32, 0xFFFF))
+	f.maxStack += max(f.maxStack/2, 128)
 	if hhea := table("hhea"); len(hhea) >= 36 {
 		f.numHMetrics = int(binary.BigEndian.Uint16(hhea[34:]))
 	}
@@ -160,26 +169,43 @@ func (f *Font) hMetrics(gid int) (advance, lsb int32) {
 
 // glyphData returns the bytes of a glyph's record in glyf: empty for a glyph with no outline, and ok false for one
 // the font does not have or describes wrongly.
+//
+// Two kinds of broken loca table are mended the way FreeType mends them, where Skrifa gives the glyph up: a last glyph
+// that runs past the end of glyf is cut off there, and a glyph whose record ends before it starts, in a table that is
+// out of order, is taken to run to the end of glyf. The glyph's own header and point counts say how much of that is
+// read.
 func (f *Font) glyphData(gid int) (data []byte, ok bool) {
 	if gid < 0 || gid >= f.numGlyphs {
 		return nil, false
 	}
-	var start, end int
+	var start, end, locations uint64
 	if f.longLoca {
-		if (gid+2)*4 > len(f.loca) {
+		locations = uint64(len(f.loca) / 4)
+		if uint64(gid)+2 > locations {
 			return nil, false
 		}
-		start = int(binary.BigEndian.Uint32(f.loca[gid*4:]))
-		end = int(binary.BigEndian.Uint32(f.loca[gid*4+4:]))
+		start = uint64(binary.BigEndian.Uint32(f.loca[gid*4:]))
+		end = uint64(binary.BigEndian.Uint32(f.loca[gid*4+4:]))
 	} else {
-		if (gid+2)*2 > len(f.loca) {
+		locations = uint64(len(f.loca) / 2)
+		if uint64(gid)+2 > locations {
 			return nil, false
 		}
-		start = int(binary.BigEndian.Uint16(f.loca[gid*2:])) * 2
-		end = int(binary.BigEndian.Uint16(f.loca[gid*2+2:])) * 2
+		start = uint64(binary.BigEndian.Uint16(f.loca[gid*2:])) * 2
+		end = uint64(binary.BigEndian.Uint16(f.loca[gid*2+2:])) * 2
 	}
-	if start > end || end > len(f.glyf) {
+	size := uint64(len(f.glyf))
+	if start > size {
 		return nil, false
+	}
+	switch {
+	case end < start:
+		end = size
+	case end > size:
+		if uint64(gid)+2 != locations {
+			return nil, false
+		}
+		end = size
 	}
 	return f.glyf[start:end], true
 }
@@ -391,6 +417,8 @@ func parseCompositeGlyph(body []byte) (components []component, instructions []by
 			return nil, nil, false
 		}
 		if c.flags&compMoreComponents == 0 {
+			// The instructions are read when the last component says there are some, as FreeType reads them;
+			// read-fonts reads them when any component does.
 			if c.flags&compHaveInstructions != 0 && len(body) >= 2 {
 				n := int(binary.BigEndian.Uint16(body))
 				if len(body) >= 2+n {

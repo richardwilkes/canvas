@@ -57,7 +57,9 @@ const (
 	programGlyph
 )
 
-// maxRunInstructions bounds a single program run.
+// maxRunInstructions bounds the work of a run: the instructions it executes or skips, and the points, stack entries
+// and definitions walked by the instructions that go through many for one count. The font and control value programs
+// get one each, and so does the whole of a glyph, its components' programs included.
 const maxRunInstructions = 1_000_000
 
 // maxCallDepth is the depth of FreeType's call stack.
@@ -90,7 +92,9 @@ type engine struct {
 	functions    []definition
 	instructions []definition
 	// cvt and storage are what is read. For a glyph program they start out as the instance's own, shared and not to be
-	// written, and are swapped for the scratch copy on the first write.
+	// written, and are swapped for the scratch copy on the first write, unless an earlier program of the same glyph
+	// wrote to them, when they start out as the scratch copy (Instance.hint). Either way a nil scratch means that what
+	// is read is the copy, and a non-nil one that it is the instance's.
 	cvt            []int32
 	cvtScratch     []int32
 	storage        []int32
@@ -104,16 +108,29 @@ type engine struct {
 	loopLimit      int
 	backwardJumps  int
 	loopCalls      int
-	skipped        int
 	cvtLen         int
-	initial        program
-	current        program
+	// work is what has been charged against maxRunInstructions.
+	work    int
+	initial program
+	current program
 	// defsWritable is true only while the font and control value programs run.
 	defsWritable bool
 	// hintReliant is the font's: its glyph programs run without backward compatibility.
 	hintReliant bool
 	clearType   clearTypeState
+	// loadMode carries the backward compatibility mode an earlier glyph program of the same glyph left, which the next
+	// one starts in (Instance.hint).
+	loadMode loadMode
 }
+
+// loadMode is the backward compatibility mode of a glyph load once one of its programs has run.
+type loadMode uint8
+
+const (
+	loadModeUnset loadMode = iota
+	loadModeCompatible
+	loadModeNative
+)
 
 // runProgram runs one of the three programs from its start, reporting the error that ended it, if one did.
 func (e *engine) runProgram(p program) (err error) {
@@ -132,17 +149,15 @@ func (e *engine) runProgram(p program) (err error) {
 		}
 	}()
 	e.reset(p)
-	count := 0
+	// A glyph whose earlier programs spent the budget runs none of this one.
+	e.charge(0)
 	for {
 		ins, ok := e.decode()
 		if !ok {
 			return nil
 		}
 		e.dispatch(&ins)
-		count++
-		if count > maxRunInstructions {
-			fail(errExceededExecutionBudget)
-		}
+		e.charge(1)
 	}
 }
 
@@ -156,7 +171,6 @@ func (e *engine) reset(p program) {
 	e.gs.reset()
 	e.backwardJumps = 0
 	e.loopCalls = 0
-	e.skipped = 0
 	switch p {
 	case programFont:
 		clear(e.functions)
@@ -168,12 +182,35 @@ func (e *engine) reset(p program) {
 		if e.gs.instructControl&2 != 0 {
 			e.gs.resetRetained()
 		}
-		// A font that needs its instructions for correct contours runs without backward compatibility.
-		if !e.hintReliant && e.gs.target.isSmooth() {
-			e.gs.backwardCompatibility = e.gs.instructControl&4 == 0
-		} else {
-			e.gs.backwardCompatibility = false
+		switch e.loadMode {
+		case loadModeUnset:
+			e.gs.backwardCompatibility = e.gs.glyphBackwardCompatibility(e.hintReliant)
+		default:
+			e.gs.backwardCompatibility = e.loadMode == loadModeCompatible
 		}
+	}
+}
+
+// takeLoopCount returns how many times the instruction being run repeats, and puts the loop counter back to one.
+//
+// The iterations are charged against the budget; see charge.
+func (e *engine) takeLoopCount() uint32 {
+	count := e.gs.loopCounter
+	e.gs.loopCounter = 1
+	e.charge(int(count))
+	return count
+}
+
+// charge counts n units of work against the budget and ends the program once it is spent.
+//
+// Skrifa counts the instructions it executes, and those an IF or ELSE skips. One instruction can still walk a whole
+// zone, stack or program, so a program made of those does tens of thousands of times the work the budget allows for;
+// no font needs that, and a damaged or hostile one must not be able to ask for it. The copies a glyph program needs
+// count too: the twilight zone it starts from (Instance.hint), and the control values and storage it writes to.
+func (e *engine) charge(n int) {
+	e.work += n
+	if e.work > maxRunInstructions {
+		fail(errExceededExecutionBudget)
 	}
 }
 
@@ -264,7 +301,14 @@ func (e *engine) popIndex() int { return int(e.pop()) }
 
 func (e *engine) popCount() int { return int(max(e.pop(), 0)) }
 
+// pushInline pushes the values an instruction carries, each charged against the budget: NPUSHB and NPUSHW carry up to
+// 255.
 func (e *engine) pushInline(ins *instruction) {
+	if ins.isWords {
+		e.charge(len(ins.inline) / 2)
+	} else {
+		e.charge(len(ins.inline))
+	}
 	if ins.isWords {
 		n := len(ins.inline) / 2
 		if e.sp+n > len(e.stack) {
@@ -288,13 +332,6 @@ func (e *engine) pushInline(ins *instruction) {
 
 // Control flow.
 
-func (e *engine) skippingInstruction() {
-	e.skipped++
-	if e.skipped > maxRunInstructions {
-		fail(errExceededExecutionBudget)
-	}
-}
-
 func (e *engine) opIf() {
 	if e.pop() != 0 {
 		return
@@ -303,7 +340,7 @@ func (e *engine) opIf() {
 	depth := 1
 	for out := false; !out; {
 		opcode := e.decodeNextOpcode()
-		e.skippingInstruction()
+		e.charge(1)
 		switch opcode {
 		case opIF:
 			depth++
@@ -319,7 +356,7 @@ func (e *engine) opIf() {
 func (e *engine) opElse() {
 	for depth := 1; depth != 0; {
 		opcode := e.decodeNextOpcode()
-		e.skippingInstruction()
+		e.charge(1)
 		switch opcode {
 		case opIF:
 			depth++
@@ -350,13 +387,14 @@ func (e *engine) doJump(test bool) {
 
 // Function and instruction definitions.
 
-func allocateDefinition(defs []definition, key int32) *definition {
+func (e *engine) allocateDefinition(defs []definition, key int32) *definition {
 	// First see if the key can be used as an index, which it can for any well-behaved font's functions.
 	index := -1
 	if key >= 0 && int(key) < len(defs) && (!defs[key].active || defs[key].key == key) {
 		index = int(key)
 	} else {
 		// Otherwise walk backward for an active entry with the key, remembering the last inactive one.
+		e.charge(len(defs))
 		for i := len(defs) - 1; i >= 0; i-- {
 			if defs[i].active {
 				if defs[i].key == key {
@@ -375,10 +413,11 @@ func allocateDefinition(defs []definition, key int32) *definition {
 	return &defs[index]
 }
 
-func findDefinition(defs []definition, key int32) (definition, bool) {
+func (e *engine) findDefinition(defs []definition, key int32) (definition, bool) {
 	if key >= 0 && int(key) < len(defs) && defs[key].active && defs[key].key == key {
 		return defs[key], true
 	}
+	e.charge(len(defs))
 	for i := len(defs) - 1; i >= 0; i-- {
 		if defs[i].active && defs[i].key == key {
 			return defs[i], true
@@ -391,13 +430,14 @@ func (e *engine) doDef(defs []definition, key int32) {
 	if e.initial == programGlyph || !e.defsWritable {
 		fail(errDefinitionInGlyphProgram)
 	}
-	def := allocateDefinition(defs, key)
+	def := e.allocateDefinition(defs, key)
 	start := e.pc
 	for {
 		ins, ok := e.decode()
 		if !ok {
 			fail(errUnexpectedEndOfBytecode)
 		}
+		e.charge(1)
 		switch ins.opcode {
 		case opFDEF, opIDEF:
 			fail(errNestedDefinition)
@@ -445,7 +485,7 @@ func (e *engine) callFunction(count uint32, key int32) {
 	if count == 0 {
 		return
 	}
-	def, ok := findDefinition(e.functions, key)
+	def, ok := e.findDefinition(e.functions, key)
 	if !ok {
 		fail(errInvalidDefinition)
 	}
@@ -454,7 +494,7 @@ func (e *engine) callFunction(count uint32, key int32) {
 
 // opUnknown runs an instruction the font defined for itself with IDEF, if it did.
 func (e *engine) opUnknown(opcode uint8) {
-	def, ok := findDefinition(e.instructions, int32(opcode))
+	def, ok := e.findDefinition(e.instructions, int32(opcode))
 	if !ok {
 		fail(errUnhandledOpcode)
 	}
@@ -486,6 +526,7 @@ func (e *engine) cvtGet(index int) int32 {
 // cvtSet reports whether the index was valid.
 func (e *engine) cvtSet(index int, value int32) bool {
 	if e.cvtScratch != nil {
+		e.charge(len(e.cvt))
 		copy(e.cvtScratch, e.cvt)
 		e.cvt = e.cvtScratch
 		e.cvtScratch = nil
@@ -499,6 +540,7 @@ func (e *engine) cvtSet(index int, value int32) bool {
 
 func (e *engine) storageSet(index int, value int32) {
 	if e.storageScratch != nil {
+		e.charge(len(e.storage))
 		copy(e.storageScratch, e.storage)
 		e.storage = e.storageScratch
 		e.storageScratch = nil

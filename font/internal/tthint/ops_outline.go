@@ -13,8 +13,7 @@ package tthint
 
 func (e *engine) opFLIPPT() {
 	gs := &e.gs
-	count := gs.loopCounter
-	gs.loopCounter = 1
+	count := e.takeLoopCount()
 	if gs.backwardCompatibility && gs.didIUPX && gs.didIUPY {
 		for range count {
 			e.pop()
@@ -42,6 +41,7 @@ func (e *engine) setOnCurveForRange(on bool) {
 	if low < 0 || high < 0 || low > high || high > len(flags) {
 		fail(errInvalidPointRange)
 	}
+	e.charge(high - low)
 	for i := low; i < high; i++ {
 		if on {
 			flags[i] |= flagOnCurve
@@ -54,9 +54,7 @@ func (e *engine) setOnCurveForRange(on bool) {
 func (e *engine) opSHP(opcode uint8) {
 	gs := &e.gs
 	disp := gs.pointDisplacement(opcode)
-	count := gs.loopCounter
-	gs.loopCounter = 1
-	for range count {
+	for range e.takeLoopCount() {
 		gs.moveZP2Point(e.popIndex(), disp.dx, disp.dy, true)
 	}
 }
@@ -77,6 +75,7 @@ func (e *engine) opSHC(opcode uint8) {
 	if gs.zp2 != zoneTwilight {
 		end = z.contour(contour) + 1
 	}
+	e.charge(max(end-start, 0))
 	for i := start; i < end; i++ {
 		if disp.zone != gs.zp2 || disp.index != i {
 			gs.moveZP2Point(i, disp.dx, disp.dy, true)
@@ -95,6 +94,7 @@ func (e *engine) opSHZ(opcode uint8) {
 	} else if len(z.contours) != 0 {
 		end = int(z.contours[len(z.contours)-1]) + 1
 	}
+	e.charge(end)
 	for i := range end {
 		if disp.zone != gs.zp2 || disp.index != i {
 			gs.moveZP2Point(i, disp.dx, disp.dy, false)
@@ -108,10 +108,8 @@ func (e *engine) opSHPIX() {
 	amount := e.pop()
 	dx := mul14(amount, gs.freedomVector.X)
 	dy := mul14(amount, gs.freedomVector.Y)
-	count := gs.loopCounter
-	gs.loopCounter = 1
 	didIUP := gs.didIUPX && gs.didIUPY
-	for range count {
+	for range e.takeLoopCount() {
 		p := e.popIndex()
 		if gs.backwardCompatibility {
 			if inTwilight ||
@@ -132,7 +130,10 @@ func (e *engine) opMSIRP(opcode uint8) {
 		return
 	}
 	if gs.zp1 == zoneTwilight {
-		*gs.zone(gs.zp1).pointRef(point) = gs.zone(gs.zp0).originalPoint(gs.rp0)
+		// A twilight point is first put at the reference point's original position, as in FreeType. Skrifa writes that
+		// into the point's current position, which the last line here overwrites, so the move starts from wherever
+		// the point's original position already was.
+		*gs.zone(gs.zp1).originalRef(point) = gs.zone(gs.zp0).originalPoint(gs.rp0)
 		gs.moveOriginal(gs.zp1, point, distance)
 		*gs.zone(gs.zp1).pointRef(point) = gs.zone(gs.zp1).originalPoint(point)
 	}
@@ -360,24 +361,33 @@ func (e *engine) opISECT() {
 
 func (e *engine) opIP() {
 	gs := &e.gs
-	count := gs.loopCounter
-	gs.loopCounter = 1
-	if !gs.inBounds(gs.zp0, gs.rp1) || !gs.inBounds(gs.zp1, gs.rp2) {
+	if !gs.inBounds(gs.zp0, gs.rp1) {
+		gs.loopCounter = 1
 		return
 	}
+	count := e.takeLoopCount()
 	inTwilight := gs.zp0 == zoneTwilight || gs.zp1 == zoneTwilight || gs.zp2 == zoneTwilight
 	z0, z1 := gs.zone(gs.zp0), gs.zone(gs.zp1)
 	var orusBase Point
-	var oldRange int32
 	if inTwilight {
 		orusBase = z0.originalPoint(gs.rp1)
-		oldRange = gs.dualProject(z1.originalPoint(gs.rp2), orusBase)
 	} else {
 		orusBase = z0.unscaledPoint(gs.rp1)
-		oldRange = gs.dualProject(z1.unscaledPoint(gs.rp2), orusBase)
 	}
 	curBase := z0.point(gs.rp1)
-	curRange := gs.project(z1.point(gs.rp2), curBase)
+	// With rp2 out of range the points are still moved, as in every FreeType: some shipped fonts call IP so. There is
+	// no range to scale by, so a point is put at its original distance from rp1 as measured, which outside the
+	// twilight zone is in font units, taken as a distance in pixels (FreeType's new_dist = org_dist on orus). That is
+	// FreeType's arithmetic, not a mistake to correct here. Skrifa skips the instruction.
+	var oldRange, curRange int32
+	if gs.inBounds(gs.zp1, gs.rp2) {
+		if inTwilight {
+			oldRange = gs.dualProject(z1.originalPoint(gs.rp2), orusBase)
+		} else {
+			oldRange = gs.dualProject(z1.unscaledPoint(gs.rp2), orusBase)
+		}
+		curRange = gs.project(z1.point(gs.rp2), curBase)
+	}
 	for range count {
 		point := e.popIndex()
 		if !gs.inBounds(gs.zp2, point) {
@@ -421,6 +431,9 @@ func (e *engine) opIUP(opcode uint8) {
 		}
 	}
 	if run {
+		// It walks every contour as well, and contours that share an end point are not bounded by the points.
+		z := gs.zone(zoneGlyph)
+		e.charge(len(z.points) + len(z.contours))
 		gs.zone(zoneGlyph).iup(axis)
 	}
 }

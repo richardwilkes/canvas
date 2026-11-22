@@ -11,6 +11,7 @@ package tthint
 
 import (
 	"errors"
+	"math"
 	"unsafe"
 )
 
@@ -47,6 +48,15 @@ type scratch struct {
 	flags            []uint8
 	contours         []uint16
 	engine           engine
+	work             int // what the glyph being loaded has charged against the budget so far
+	// cvtWritten and storageWritten report that a program of the glyph being loaded has written to cvt or storage,
+	// which then hold the values every later program of the glyph starts from.
+	cvtWritten     bool
+	storageWritten bool
+	// twilightCopied reports that the twilight zone of the glyph being loaded has been copied from the instance's.
+	twilightCopied bool
+	// mode is the backward compatibility mode the glyph's last program left, loadModeUnset before any has run.
+	mode loadMode
 }
 
 // ErrHintingDisabled is returned by NewInstance when the font turns hinting off at the requested size, which fonts do
@@ -64,6 +74,14 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 	size := int32(ppem * 64)
 	if f.forceIntegerPPEM {
 		size = round26(size)
+	}
+	if size <= 0 {
+		// A size that rounds to nothing would scale every point to the origin.
+		return nil, errors.New("invalid size")
+	}
+	if int64(size)<<16/int64(f.unitsPerEm) > math.MaxInt32 {
+		// The 16.16 scale would wrap, and turn the outline inside out.
+		return nil, errors.New("invalid size")
 	}
 	scale := divFixed(size, int32(f.unitsPerEm))
 	// The integer ppem instructions see is rounded in fixed point, as FreeType does.
@@ -108,6 +126,7 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 	if err := e.runProgram(programFont); err != nil {
 		return nil, err
 	}
+	e.work = 0
 	if err := e.runProgram(programControlValue); err != nil {
 		return nil, err
 	}
@@ -167,10 +186,7 @@ func (in *Instance) roundCompositeXOffset() bool {
 
 // backwardCompatibility reports whether glyph programs start out in backward compatibility mode.
 func (in *Instance) backwardCompatibility() bool {
-	if !in.font.hintReliant && in.graphics.target.isSmooth() {
-		return in.graphics.instructControl&4 == 0
-	}
-	return false
+	return in.graphics.glyphBackwardCompatibility(in.font.hintReliant)
 }
 
 // hint runs a glyph program over the given points, which end with the four phantom points. Errors end the program
@@ -179,9 +195,17 @@ func (in *Instance) backwardCompatibility() bool {
 func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags []uint8, contours []uint16,
 	bytecode []byte, isComposite bool,
 ) (keepPhantom bool) {
-	copy(s.twilightScaled, in.twilightScaled)
-	copy(s.twilightOriginal, in.twilightOriginal)
-	copy(s.twilightFlags, in.twilightFlags)
+	// A glyph starts from the twilight zone the control value program left, which is copied before its first program
+	// and charged like the instructions; nothing has been charged before it, and a zone is far smaller than the budget.
+	// Its later programs carry on with the copy, as FreeType's do (see below).
+	work := s.work
+	if !s.twilightCopied {
+		work += len(in.twilightScaled)
+		copy(s.twilightScaled, in.twilightScaled)
+		copy(s.twilightOriginal, in.twilightOriginal)
+		copy(s.twilightFlags, in.twilightFlags)
+		s.twilightCopied = true
+	}
 	e := &s.engine
 	*e = engine{
 		bytecode:       [3][]byte{in.font.fpgm, in.font.prep, bytecode},
@@ -195,6 +219,24 @@ func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags [
 		cvtLen:         len(in.font.cvt),
 		hintReliant:    in.font.hintReliant,
 		clearType:      in.clearType,
+		work:           work,
+		loadMode:       s.mode,
+	}
+	// What a program writes to the control values, the storage and the twilight zone is seen by the programs that run
+	// after it for the same glyph, its other components' and the composite's own, as in FreeType, whose glyph load
+	// keeps one copy of each from the first write to the end. So is the backward compatibility mode an INSTCTRL
+	// leaves, which FreeType sets once per glyph load (loadMode). ttfautohint's composites depend on it: their first,
+	// dummy component sets a control value that the later ones test. Skrifa starts every program from the control
+	// value program's tables instead; this package follows FreeType here because it imitates Skia's FreeType backend,
+	// which draws the text of the platforms it stands in for, and every FreeType version agrees on it within a glyph
+	// load. Across glyph loads they do not: FreeType keeps the twilight zone, and through 2.14 a WCVTF that is a
+	// load's first write to the control values, for the loads after, so a glyph comes out differently depending on
+	// what was loaded before it. Here, as in FreeType 2.15.0 for the control values, each glyph starts afresh.
+	if s.cvtWritten {
+		e.cvt, e.cvtScratch = s.cvt, nil
+	}
+	if s.storageWritten {
+		e.storage, e.storageScratch = s.storage, nil
 	}
 	e.gs.retainedState = in.graphics
 	e.gs.isComposite = isComposite
@@ -214,5 +256,22 @@ func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags [
 	e.setLoopLimit()
 	// An error here is the font's, and the outline is used as far as its program got, phantom points included.
 	e.runProgram(programGlyph) //nolint:errcheck // a failed glyph program keeps what it did; see above
+	s.work = e.work
+	s.cvtWritten = e.cvtScratch == nil
+	s.storageWritten = e.storageScratch == nil
+	s.mode = loadModeNative
+	if e.gs.backwardCompatibility {
+		s.mode = loadModeCompatible
+	}
 	return !e.gs.backwardCompatibility
+}
+
+// loadBackwardCompatibility reports whether the glyph being loaded is in backward compatibility mode: the mode its
+// last program left, which an INSTCTRL in a glyph program can change for the rest of the load, or the one its programs
+// start in if none has run yet.
+func (in *Instance) loadBackwardCompatibility(s *scratch) bool {
+	if s.mode == loadModeUnset {
+		return in.backwardCompatibility()
+	}
+	return s.mode == loadModeCompatible
 }

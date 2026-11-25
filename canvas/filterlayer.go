@@ -446,8 +446,22 @@ func (c *Canvas) aboutToDraw(paint *Paint, rawBounds *geom.Rect) (*Paint, func()
 	working.ImageFilter = nil
 	working.BlendMode = raster.BlendSrcOver
 
+	// The layer must hold what the working paint draws, which its stroke, path effect and mask filter take past the
+	// geometry; a paint whose reach cannot be bounded gets an unbounded layer, as in Skia's AutoLayerForImageFilter.
+	// That is a path effect that cannot compute fast bounds (Path1D, Line2D, Path2D), whose layer is then as large as
+	// the clip: a stamped stroke under a blur filter on a large canvas costs a clip-sized layer and blur per draw, as it
+	// does in Skia. Bounding it by the path the effect produces would be cheaper but depart from Skia.
+	layerBounds := rawBounds
+	if rawBounds != nil {
+		if working.canComputeFastBounds() {
+			fast := working.computeFastBounds(*rawBounds)
+			layerBounds = &fast
+		} else {
+			layerBounds = nil
+		}
+	}
 	c.saveCount++
-	c.internalSaveLayer(rawBounds, restorePaint)
+	c.internalSaveLayer(layerBounds, restorePaint)
 	return &working, func() {
 		c.saveCount--
 		c.internalRestore()

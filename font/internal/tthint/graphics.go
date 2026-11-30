@@ -333,7 +333,8 @@ func (gs *graphicsState) inBounds(zp zonePointer, index int) bool {
 	return index >= 0 && index < len(gs.zones[zp].points)
 }
 
-// Zone accessors. An index the font got wrong raises a hintError, which ends the program.
+// Zone accessors. An index the font got wrong raises a hintError, which ends the program, except in unscaledPoint, which
+// returns the origin for it: the twilight zone, whose unscaled points are all at the origin, keeps none of them.
 
 func (z *zone) point(index int) Point {
 	if index < 0 || index >= len(z.points) {

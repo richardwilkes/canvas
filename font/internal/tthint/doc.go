@@ -40,9 +40,10 @@
 // The ClearType mode is chosen per instance (NewInstance). ClearTypeClassic is FreeType's classic interpreter, which
 // the tests compare against, and ClearTypeEnhanced the DirectWrite-style one, the default of Skrifa's newer scaler;
 // which FreeType versions each matches is set out below. Under ClearTypeEnhanced a version 1 gasp table decides per
-// size whether the font is grid fit at all and whether GETINFO reports symmetric smoothing, and a font that turns
-// backward compatibility off, as fonts written for ClearType do, keeps its horizontal moves unrounded, approximating
-// ClearType's sixteen positions per pixel (nativeClearTypeX).
+// size whether GETINFO reports symmetric smoothing and, for a smooth target and a font that is not hint-reliant,
+// whether the font is grid fit at all: a hint-reliant font, or TargetMono, stays grid fit whatever the table says. A
+// font that turns backward compatibility off, as fonts written for ClearType do, keeps its horizontal moves unrounded,
+// approximating ClearType's sixteen positions per pixel (nativeClearTypeX).
 //
 // Skrifa, and so this package, mixes FreeType versions, which matters for which output the modes match. Measured
 // against FreeType on 48 TrueType fonts of Windows at 9 to 20 ppem, grayscale and LCD, 1.45 million glyph loads in all:
@@ -55,12 +56,14 @@
 //     with bit 1 of the instruction control flags set, glyph programs start from the default state, as from 2.14.0,
 //     where 2.13 starts them from the control value program's (glyphBackwardCompatibility); and FLIPPT, once IUP has
 //     run in both directions in backward compatibility mode, takes its operands off the stack, as from 2.14.0, where
-//     2.13 leaves them. Later versions also differ from 2.13 in ways Skrifa does not follow: from 2.13.3 control
-//     values are scaled at full precision, where 2.13 drops the scale's low six bits, which moves stems and heights
-//     wherever the scale has such bits, for fonts whose units per em are not a power of two and, at fractional sizes,
-//     for those that do not ask for whole ones; 2.14 rounds the horizontal offset of a component that asks to be
-//     rounded whenever backward compatibility is off, reworks the arithmetic of moves, has IP with rp1 out of range
-//     take its operands off the stack, and gives the stack more slack than 2.13 (which this package adopts, NewFont).
+//     2.13 leaves them. Unlike Skrifa, it also places the vertical phantom points half the advance across for
+//     TargetLight, as from 2.14.0, where 2.13 leaves them at zero for that target, taking it for LCD in a flag test
+//     (load). Later versions also differ from 2.13 in ways Skrifa does not follow: from 2.13.3 control values are
+//     scaled at full precision, where 2.13 drops the scale's low six bits, which moves stems and heights wherever the
+//     scale has such bits, for fonts whose units per em are not a power of two and, at fractional sizes, for those that
+//     do not ask for whole ones; 2.14 rounds the horizontal offset of a component that asks to be rounded whenever
+//     backward compatibility is off, reworks the arithmetic of moves, has IP with rp1 out of range take its operands
+//     off the stack, and gives the stack more slack than 2.13 (which this package adopts, NewFont).
 //   - ClearTypeEnhanced is close to FreeType 2.15.0, which added native ClearType, and rounds component offsets as
 //     2.15.0 does. It lets the gasp table turn grid fitting off for any smooth target where FreeType does so for
 //     horizontal LCD alone; it lacks 2.15.0's arithmetic of moves, which leaves a point untouched when the freedom
@@ -86,16 +89,17 @@
 //   - SDPVTL on two points that coincide in the original outline sets both vectors without the rotation. Skrifa still
 //     rotates the projection vector (dispatch).
 //   - AA takes its operand off the stack. Skrifa leaves it there (dispatch).
-//   - A component's scaled offset is scaled by the length of the transform's columns as FreeType measures it, by
-//     CORDIC, which is a unit off the exact length for some (vectorLength). Skrifa uses an approximation that is short
-//     for a rotated component (hypot16).
+//   - A component's scaled offset is scaled along each axis by the length of the transform's row for that axis, (xx,
+//     xy) for x and (yx, yy) for y, as FreeType measures it, by CORDIC, which is a unit off the exact length for some
+//     (vectorLength). Skrifa uses an approximation that is short for a rotated component (hypot16).
 //   - The control value program starts from the default graphics state, the control values as scaled from the font,
 //     the storage cleared and the twilight points at the origin, whatever the font program wrote outside its
-//     definitions. Skrifa runs it on from the state the font program left (NewInstance).
+//     definitions, as FreeType 2.13 and 2.15 do; 2.14 keeps some of the graphics state the font program left for a
+//     font with no control value program. Skrifa runs it on from the state the font program left (NewInstance).
 //   - The vertical phantom points sit half the advance across for TargetNormal and TargetLight, as FreeType places
-//     them for grayscale ClearType, and only the coordinates FreeType rounds are rounded before a program runs: the
-//     horizontal ones' x and the vertical ones' y. Skrifa puts them at zero across for every target, and rounds both
-//     coordinates of all four (roundPhantom).
+//     them for grayscale ClearType (TargetLight only from 2.14.0, see above), and only the coordinates FreeType rounds
+//     are rounded before a program runs: the horizontal ones' x and the vertical ones' y. Skrifa puts them at zero
+//     across for every target, and rounds both coordinates of all four (load, roundPhantom).
 //   - A control value program that sets bit 1 of the instruction control flags as well as bit 2 leaves glyphs in
 //     backward compatibility mode, and the loader treats them so (hdmx, phantom points): FreeType decides the mode
 //     from the default state then. Skrifa's loader reads bit 2 as the program left it (glyphBackwardCompatibility).

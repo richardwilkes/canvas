@@ -13,8 +13,9 @@ package font
 // entries of the previous generation are still found, and move to the current one when they are, so a working set up
 // to the limit stays cached however long it is used, and one somewhat over it mostly does, where clearing a full cache
 // would forget the whole working set each time it went round. A generation is full at limit entries, or, with weigh
-// set, once its entries weigh budget; it holds at most twice either. It is not safe for concurrent use; its owner locks
-// around it.
+// set, once its entries weigh budget; an empty one takes an entry whatever it weighs. The two generations hold at most
+// twice limit entries, and weigh at most twice budget unless one of them is a single entry that weighs more than budget
+// on its own. It is not safe for concurrent use; its owner locks around it.
 type generations[K comparable, V any] struct {
 	current  map[K]V
 	previous map[K]V

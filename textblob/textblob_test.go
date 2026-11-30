@@ -38,6 +38,14 @@ func glyphsFor(f *font.Font, text string) []uint16 {
 	return glyphs[:n]
 }
 
+// inkWithin reports whether ink, a glyph's measured bounds offset to where it is drawn, lies within bounds rounded out
+// to whole pixels, which is what a layer sized from them or a quick reject against them uses. Measured bounds are
+// rounded out already, so they can reach a fraction of a pixel past unrounded bounds that hold every pixel drawn.
+func inkWithin(ink, bounds geom.Rect) bool {
+	r := bounds.RoundOutRect()
+	return ink.Left >= r.Left && ink.Top >= r.Top && ink.Right <= r.Right && ink.Bottom <= r.Bottom
+}
+
 func TestBuilderEmpty(t *testing.T) {
 	b := NewBuilder()
 	if blob := b.Make(); blob != nil {
@@ -509,7 +517,7 @@ func TestHintedInkWithinSourceBounds(t *testing.T) {
 	for i, p := range positions {
 		at := ink[0].Offset(p.X, p.Y)
 		for name, bounds := range map[string]geom.Rect{"run": runBounds, "blob": blobBounds} {
-			if at.Left < bounds.Left || at.Top < bounds.Top || at.Right > bounds.Right || at.Bottom > bounds.Bottom {
+			if !inkWithin(at, bounds) {
 				t.Errorf("glyph %d: ink %v outside the %s bounds %v", i, at, name, bounds)
 			}
 		}
@@ -586,7 +594,7 @@ func TestUnhintedInkWithinHintedRunBounds(t *testing.T) {
 		for i, p := range positions {
 			at := ink[0].Offset(p.X, p.Y)
 			for name, r := range bounds {
-				if at.Left < r.Left || at.Top < r.Top || at.Right > r.Right || at.Bottom > r.Bottom {
+				if !inkWithin(at, r) {
 					t.Errorf("empty font bounds %v, glyph %d: unhinted ink %v outside the %s bounds %v", emptyBounds, i,
 						at, name, r)
 				}
@@ -638,7 +646,7 @@ func TestGrayscaleHintedInkWithinSubpixelSourceBounds(t *testing.T) {
 			bounds["default-positioned blob"] = defaultBounds
 		}
 		for name, bounds := range bounds {
-			if at.Left < bounds.Left || at.Top < bounds.Top || at.Right > bounds.Right || at.Bottom > bounds.Bottom {
+			if !inkWithin(at, bounds) {
 				t.Errorf("glyph %d: grayscale ink %v outside the %s bounds %v", i, at, name, bounds)
 			}
 		}

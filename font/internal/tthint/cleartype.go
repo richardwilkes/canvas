@@ -20,9 +20,10 @@ const (
 	// horizontal moves to whole pixels. It is FreeType 2.13's behavior, but for a few rules of later versions (see the
 	// package comment), and that of Skrifa's HintingInstance.
 	ClearTypeClassic ClearType = iota
-	// ClearTypeEnhanced lets a version 1 gasp table select symmetric smoothing and grid fitting per size, and leaves
-	// the horizontal moves of glyphs that opt out of backward compatibility unrounded, as DirectWrite does. It is the
-	// default of Skrifa's newer scaler, and close to FreeType 2.15.0 (see the package comment).
+	// ClearTypeEnhanced lets a version 1 gasp table select symmetric smoothing per size, and grid fitting per size for
+	// a smooth target and a font that is not hint-reliant, and leaves the horizontal moves of glyphs that opt out of
+	// backward compatibility unrounded, as DirectWrite does. It is the default of Skrifa's newer scaler, and close to
+	// FreeType 2.15.0 (see the package comment).
 	ClearTypeEnhanced
 )
 

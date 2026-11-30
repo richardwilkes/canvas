@@ -18,8 +18,10 @@
 //     same advance its strike draws with.
 //   - Fill bounds come from the glyph extents (the outline control box) mapped through the text matrix and rounded out
 //     (saturateBounds) — except for the color and bitmap-strike lanes, whose extent the control box does not describe:
-//     those come from the drawing strike itself (laneGlyph), the same source SkFont::measureText routes through. A
-//     typeface with bitmap strikes takes its outline control box from the outline, which its extents do not describe.
+//     those come from the drawing strike itself (laneGlyph), the same source SkFont::measureText routes through. So do
+//     the unhinted outline glyphs of such a typeface, which are then measured as drawn even where that is not the
+//     outline's control box: a glyph that the bitmap strike for the size lacks takes the extents, which answer from
+//     the largest strike where that has the glyph (ScalerContext.generateMetrics).
 //     With HintingFull they come from the hinted outline's control box instead (hintedBounds), since that is what is
 //     drawn and hinting moves edges off the design extents. Subpixel text joins the ink it has where it is drawn for
 //     grayscale, where LCD is refused (hintedBounds).
@@ -231,7 +233,9 @@ func (st *strike) glyphBounds(gid uint16) geom.Rect {
 	r, hinted, grayscale := st.hintedBounds(gid)
 	if !hinted {
 		if lane != nil && !mayBeClamped(lane) {
-			// The drawing strike measured the unhinted outline as designBounds does, through the same matrix, and keeps it.
+			// The drawing strike measured the unhinted glyph through the same matrix, and keeps it. For a typeface with
+			// bitmap strikes that is not always designBounds' box: a glyph the strike for the size lacks takes the
+			// extents, which answer from the largest strike where that has the glyph, as drawing does.
 			r = glyphRect(lane)
 		} else {
 			r = st.designBounds(gid)

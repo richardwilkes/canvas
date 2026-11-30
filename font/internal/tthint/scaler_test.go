@@ -400,9 +400,9 @@ func TestScaledComponentOffset(t *testing.T) {
 }
 
 // TestScaledComponentOffsetMeasuredAsFreeType checks that a scaled offset is scaled by the length FreeType measures, by
-// CORDIC, where that is a unit off the exact one: the transform's second column is 32801 long in 16.16 to FreeType, and
-// exactly 32800.4999, so the y offset of 994 units comes to 498 and not 497, and rounded to the grid at 170 pixels per
-// em the component lands a pixel higher. The points are FreeType 2.13.2's.
+// CORDIC, where that is a unit off the exact one: the transform's second row, (yx, yy), which scales the y offset, is
+// 32801 long in 16.16 to FreeType, and exactly 32800.4999, so the y offset of 994 units comes to 498 and not 497, and
+// rounded to the grid at 170 pixels per em the component lands a pixel higher. The points are FreeType 2.13.2's.
 func TestScaledComponentOffsetMeasuredAsFreeType(t *testing.T) {
 	const flags = compArgsAreWords | compArgsAreXYValues | compHaveTwoByTwo | compScaledOffset
 	for _, tc := range []struct {
@@ -428,7 +428,7 @@ func TestScaledComponentOffsetMeasuredAsFreeType(t *testing.T) {
 }
 
 // TestVectorLength checks the length of vectors as FreeType's FT_Vector_Length measures them, where that is not the
-// exactly rounded length: transform columns, whose components are 2.14 values widened to 16.16, and a vector large
+// exactly rounded length: transform rows, whose components are 2.14 values widened to 16.16, and a vector large
 // enough to be scaled down rather than up first. The lengths are FreeType 2.13.2's and 2.15.0's.
 func TestVectorLength(t *testing.T) {
 	for _, tc := range []struct{ x, y, want int64 }{

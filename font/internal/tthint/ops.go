@@ -794,9 +794,8 @@ func (e *engine) opDELTAC(opcode uint8) {
 		if ppem != (uint32(b)&0xF0)>>4+bias {
 			continue
 		}
+		// cvtGet ends the program for an index cvtSet would refuse.
 		value := e.cvtGet(index)
-		if !e.cvtSet(index, value+e.deltaStep(b)) {
-			fail(errInvalidCvtIndex)
-		}
+		e.cvtSet(index, value+e.deltaStep(b))
 	}
 }

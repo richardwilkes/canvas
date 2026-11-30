@@ -533,15 +533,18 @@ func hintedSizeFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hin
 
 var hintOutlinePool = sync.Pool{New: func() any { return new(tthint.Outline) }}
 
-// maxPendingOutlines bounds the outlines a context keeps for glyphs whose paths have not been asked for.
-const maxPendingOutlines = 256
-
-// pendingOutlines are the outlines a context has hinted for glyphs it has not drawn yet. A glyph is asked for its
-// bounds and later for its path, usually with the bounds of the rest of its run in between, and keeping the outline
-// until then is what lets its program run once. nil stands for a glyph that is not hinted.
-type pendingOutlines struct {
-	outlines map[uint16]*tthint.Outline
-	mu       sync.Mutex
+// pendingOutline is the outline a context last hinted for a glyph's box, kept until the glyph's path is built from it
+// or the strike call that hinted it returns (releaseHintedOutline). A strike asks for a glyph's box and, when it
+// draws the glyph as a mask or a path, for its path in the same call, and keeping the outline between the two is what
+// lets the glyph's program run once. Nothing is kept from one call to the next: a glyph that is measured and never
+// drawn, or whose image is made in a later call, as the GPU's atlas makes it at flush, would hold its outline for as
+// long as the strike lives, outside the strike cache's byte budget. Such a glyph is hinted again for its path, as
+// Skia's FreeType backend loads a glyph again for its image.
+type pendingOutline struct {
+	outline *tthint.Outline // nil for a glyph the font describes wrongly
+	gid     uint16
+	set     bool
+	mu      sync.Mutex
 }
 
 // hinter returns the prepared size the context hints with, or nil if it draws unhinted outlines. The context holds it
@@ -568,41 +571,40 @@ func (c *ScalerContext) hinter() *hintedSize {
 }
 
 // hintedOutline returns gid's hinted outline, which has no points if the glyph has no outline, or nil if the font
-// describes the glyph wrongly. The caller holds c.outlines.mu, and until it lets go the outline is its to read.
+// describes the glyph wrongly, and keeps it pending in place of any other. The caller holds c.pending.mu, and until it
+// lets go the outline is its to read.
 func (c *ScalerContext) hintedOutline(gid uint16) *tthint.Outline {
-	pending := &c.outlines
-	if outline, ok := pending.outlines[gid]; ok {
-		return outline
+	pending := &c.pending
+	if pending.set && pending.gid == gid {
+		return pending.outline
 	}
 	outline, _ := hintOutlinePool.Get().(*tthint.Outline)
 	if h := c.hinter(); h == nil || !h.instance.Outline(gid, outline) {
 		hintOutlinePool.Put(outline)
 		outline = nil
 	}
-	if len(pending.outlines) >= maxPendingOutlines {
-		// Glyphs that were measured and never drawn.
-		for _, old := range pending.outlines {
-			if old != nil {
-				hintOutlinePool.Put(old)
-			}
-		}
-		clear(pending.outlines)
-	}
-	if pending.outlines == nil {
-		pending.outlines = make(map[uint16]*tthint.Outline)
-	}
-	pending.outlines[gid] = outline
+	c.dropPendingOutline()
+	pending.outline, pending.gid, pending.set = outline, gid, true
 	return outline
 }
 
-// releaseHintedOutline gives up gid's outline once its path has been built from it. The caller holds c.outlines.mu.
-func (c *ScalerContext) releaseHintedOutline(gid uint16) {
-	if outline, ok := c.outlines.outlines[gid]; ok {
-		delete(c.outlines.outlines, gid)
-		if outline != nil {
-			hintOutlinePool.Put(outline)
-		}
+// dropPendingOutline gives up the pending outline, if there is one. The caller holds c.pending.mu.
+func (c *ScalerContext) dropPendingOutline() {
+	pending := &c.pending
+	if pending.outline != nil {
+		hintOutlinePool.Put(pending.outline)
 	}
+	pending.outline, pending.gid, pending.set = nil, 0, false
+}
+
+// releaseHintedOutline gives up the pending outline, if there is one: the strike call that hinted it is returning.
+func (c *ScalerContext) releaseHintedOutline() {
+	if !c.hints {
+		return
+	}
+	c.pending.mu.Lock()
+	c.dropPendingOutline()
+	c.pending.mu.Unlock()
 }
 
 // hintedBox returns gid's control box and advance, the zero value if the context does not hint.
@@ -611,8 +613,8 @@ func (c *ScalerContext) hintedBox(gid uint16) hintedBox {
 	if hinter == nil {
 		return hintedBox{}
 	}
-	c.outlines.mu.Lock()
-	defer c.outlines.mu.Unlock()
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
 	return hinter.box(gid, func() hintedBox { return boxOf(c.hintedOutline(gid)) })
 }
 
@@ -626,9 +628,9 @@ func (c *ScalerContext) hintedPath(gid uint16) *path.Path {
 	if !c.hints {
 		return nil
 	}
-	c.outlines.mu.Lock()
-	defer c.outlines.mu.Unlock()
-	defer c.releaseHintedOutline(gid)
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
+	defer c.dropPendingOutline()
 	return hintedOutlinePath(c.hintedOutline(gid))
 }
 

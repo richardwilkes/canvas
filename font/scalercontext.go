@@ -389,7 +389,7 @@ type ScalerContext struct {
 	typeface   *Typeface
 	// hinterRef is the prepared size, held weakly (hinter).
 	hinterRef  atomic.Pointer[weak.Pointer[hintedSize]]
-	outlines   pendingOutlines
+	pending    pendingOutline
 	rec        ScalerRec
 	single     geom.Matrix // cached rec.singleMatrix()
 	hintKey    hintKey     // the prepared size outlines are hinted with, when hints is set (hinter)

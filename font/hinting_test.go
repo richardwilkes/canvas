@@ -141,6 +141,64 @@ func TestHintedContourReconstruction(t *testing.T) {
 	}
 }
 
+// TestStrikeKeepsNoHintedOutline checks that a strike holds no hinted outline once a call returns, whether the call drew
+// its glyphs or only measured them: an outline kept for a glyph that is never drawn would stay as long as the strike,
+// outside the strike cache's budget. Within a call, the outline hinted for a glyph's box is kept for its path.
+func TestStrikeKeepsNoHintedOutline(t *testing.T) {
+	f := loadMigratedTestFont(t, 16)
+	f.SetHinting(HintingFull)
+	identity := geom.IdentityMatrix()
+	spec := MakeMaskSpec(f, nil, &identity, nil)
+	s := NewStrikeCache().FindOrCreateStrike(&spec)
+	ctx := s.scaler
+	if ctx.hinter() == nil {
+		t.Fatal("the test font was not prepared for hinting")
+	}
+	pending := func() (gid uint16, outline *tthint.Outline, ok bool) {
+		ctx.pending.mu.Lock()
+		defer ctx.pending.mu.Unlock()
+		return ctx.pending.gid, ctx.pending.outline, ctx.pending.set
+	}
+	tf := f.Typeface()
+	// Each call is given glyphs no other has hinted, so that it hints them itself rather than finding their boxes.
+	for _, tc := range []struct {
+		call func(gid uint16)
+		name string
+		ch   rune
+	}{
+		{func(gid uint16) { s.Metrics([]uint16{gid}, nil) }, "Metrics", 'a'},
+		{func(gid uint16) { s.DigestFor(ActionDirectMask, PackGlyphID(gid)) }, "DigestFor, GPU mask", 'b'},
+		{func(gid uint16) { s.DigestFor(ActionDirectMaskCPU, PackGlyphID(gid)) }, "DigestFor, CPU mask", 'c'},
+		{func(gid uint16) { s.DigestFor(ActionPath, PackGlyphID(gid)) }, "DigestFor, path", 'd'},
+		{func(gid uint16) { s.PrepareImage(PackGlyphID(gid)) }, "PrepareImage", 'e'},
+		{func(gid uint16) { s.PreparePaths([]uint16{gid}, nil) }, "PreparePaths", 'f'},
+	} {
+		tc.call(tf.UnicharToGlyph(tc.ch))
+		if gid, _, ok := pending(); ok {
+			t.Errorf("%s left glyph %d's outline pending", tc.name, gid)
+		}
+	}
+
+	gid := tf.UnicharToGlyph('g')
+	ctx.hintedBox(gid)
+	kept, outline, ok := pending()
+	if !ok || kept != gid || outline == nil || len(outline.Points) == 0 {
+		t.Fatalf("the outline hinted for glyph %d's box is not kept for its path", gid)
+	}
+	ctx.pending.mu.Lock()
+	again := ctx.hintedOutline(gid)
+	ctx.pending.mu.Unlock()
+	if again != outline {
+		t.Error("the glyph was hinted again for its path")
+	}
+	if ctx.hintedPath(gid) == nil {
+		t.Fatal("no hinted path")
+	}
+	if _, _, ok = pending(); ok {
+		t.Error("the outline is still pending once the path is built from it")
+	}
+}
+
 // TestAppendQuadraticContour checks the walk from a TrueType contour to path segments, segment by segment, for each way
 // a contour can begin: on the curve, off it with its last point on, and with no point on the curve at all.
 func TestAppendQuadraticContour(t *testing.T) {

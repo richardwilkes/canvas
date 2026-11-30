@@ -10,10 +10,13 @@
 package font
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"sync"
 	"weak"
+
+	"github.com/go-text/typesetting/font/opentype"
 
 	"github.com/richardwilkes/canvas/font/internal/tthint"
 	"github.com/richardwilkes/canvas/geom"
@@ -23,8 +26,9 @@ import (
 // Hinting: with HintingFull, the TrueType instructions a typeface carries are run by the tthint package, a port of
 // Skrifa's interpreter: glyphs are fitted to the pixel grid vertically, and horizontally too where the font asks for
 // it (see the tthint package). It applies only to a strike that is an
-// upright uniform scale, and a TrueType typeface with instructions that is not a variable font. Anywhere else the
-// unhinted outline is drawn. A font can turn hinting off at a size itself, through its control value program or, under
+// upright uniform scale, and a TrueType typeface with instructions that is not a variable font and whose units per em
+// are in range (16 to 16384), loaded from an sfnt, a collection, a WOFF or a dfont. Anywhere else the unhinted outline
+// is drawn. A font can turn hinting off at a size itself, through its control value program or, under
 // HintingStyleClearType, its gasp table: its glyphs then come from the interpreter unhinted, at the size Skrifa draws
 // them at, and with advances rounded as for hinted ones, as FreeType rounds them for any glyph hinting was asked for.
 //
@@ -349,10 +353,16 @@ func (t *Typeface) hintFont() *tthint.Font {
 		}
 		table := sfntTables(t.data, t.collectionIndex)
 		if table == nil {
+			table = wrappedSfntTables(t.data, t.collectionIndex)
+		}
+		if table == nil {
 			return
 		}
 		f, err := tthint.NewFont(table)
-		if err != nil || !f.HasInstructions() || f.HasVariations() {
+		// The hinter scales by the units per em the head table gives. The typeface takes 1000 in place of a value
+		// outside 16 to 16384, and everything else it reports is scaled by that, so such a font is left unhinted;
+		// FreeType refuses it outright.
+		if err != nil || f.UnitsPerEm() != t.upem || !f.HasInstructions() || f.HasVariations() {
 			return
 		}
 		t.hinting.font = f
@@ -438,6 +448,40 @@ func sfntTables(data []byte, index int) func(tag string) []byte {
 		tables[string(record[:4])] = data[start : start+length : start+length]
 	}
 	return func(tag string) []byte { return tables[tag] }
+}
+
+// wrappedSfntTables returns a lookup of the tables of face index in data that is a TrueType font in a wrapper go-text
+// unwraps, a WOFF or a dfont, or nil if it is not one. The tables are read, and a WOFF's decompressed, as they are
+// asked for, so each is a copy the caller keeps; the lookup is for one goroutine.
+func wrappedSfntTables(data []byte, index int) func(tag string) []byte {
+	if len(data) < 4 {
+		return nil
+	}
+	switch binary.BigEndian.Uint32(data) {
+	case 0x774F4646, 0x00000100: // 'wOFF', and a dfont's resource data offset, which go-text recognizes it by
+	default:
+		return nil
+	}
+	loaders, err := opentype.NewLoaders(bytes.NewReader(data))
+	if err != nil || index < 0 || index >= len(loaders) {
+		return nil
+	}
+	ld := loaders[index]
+	if ld.Type != opentype.TrueType && ld.Type != opentype.AppleTrueType {
+		return nil
+	}
+	tables := make(map[string][]byte)
+	return func(tag string) []byte {
+		table, ok := tables[tag]
+		if !ok {
+			var readErr error
+			if table, readErr = ld.RawTable(opentype.MustNewTag(tag)); readErr != nil {
+				table = nil
+			}
+			tables[tag] = table
+		}
+		return table
+	}
 }
 
 // HintsOutlines reports whether f's outline glyphs are drawn hinted wherever drawing hints at all (an upright uniform

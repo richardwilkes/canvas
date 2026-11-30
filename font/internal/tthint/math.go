@@ -95,6 +95,63 @@ func mulDivNoRound(a, b, c int32) int32 {
 	return int32(result)
 }
 
+// The CORDIC constants of FreeType's fttrigon.c: the shrink factor 0.858785336480436 in 0.32, the highest bit a
+// component may have and stay clear of overflow, and the number of iterations.
+const (
+	trigScale    = 0xDBD95B16
+	trigSafeMSB  = 29
+	trigMaxIters = 23
+)
+
+// vectorLength returns the length of a vector as FreeType's FT_Vector_Length measures it, by CORDIC, which is how
+// FT_Hypot measures one: it is one unit away from the exactly rounded length for some vectors.
+func vectorLength(x, y int64) int64 {
+	switch {
+	case x == 0:
+		return max(y, -y)
+	case y == 0:
+		return max(x, -x)
+	}
+	// Scale the vector so that its highest bit is trigSafeMSB (ft_trig_prenorm).
+	shift := bits.Len32(uint32(max(x, -x)|max(y, -y))) - 1
+	if shift <= trigSafeMSB {
+		shift = trigSafeMSB - shift
+		x <<= shift
+		y <<= shift
+	} else {
+		shift -= trigSafeMSB
+		x >>= shift
+		y >>= shift
+		shift = -shift
+	}
+	// Rotate it into the sector from -45 to 45 degrees, then onto the x axis (ft_trig_pseudo_polarize).
+	if y > x {
+		if y > -x {
+			x, y = y, -x
+		} else {
+			x, y = -x, -y
+		}
+	} else if y < -x {
+		x, y = -y, x
+	}
+	for i, b := 1, int64(1); i < trigMaxIters; i, b = i+1, b<<1 {
+		if y > 0 {
+			x, y = x+((y+b)>>i), y-((x+b)>>i)
+		} else {
+			x, y = x-((y+b)>>i), y+((x+b)>>i)
+		}
+	}
+	// Take out the CORDIC gain (ft_trig_downscale), then the scale.
+	length := int64((uint64(max(x, -x))*trigScale + 0x40000000) >> 32)
+	if x < 0 {
+		length = -length
+	}
+	if shift > 0 {
+		return (length + 1<<(shift-1)) >> shift
+	}
+	return int64(uint32(length) << -shift)
+}
+
 // mul14 multiplies by a 2.14 value.
 func mul14(a, b int32) int32 {
 	v := int64(a) * int64(b)

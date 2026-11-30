@@ -10,6 +10,8 @@
 package font
 
 import (
+	"bytes"
+	"encoding/binary"
 	"math"
 	"runtime"
 	"slices"
@@ -394,6 +396,67 @@ func TestHintedInkWithoutLCDSize(t *testing.T) {
 	want := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect().Offset(3, 4)
 	if ink := HintedInkBounds(f, []uint16{gid}, []geom.Point{{X: 3, Y: 4}}); ink != want || ink.IsEmpty() {
 		t.Errorf("ink %v, want the glyph's box hinted for grayscale, %v", ink, want)
+	}
+}
+
+// TestWrappedFontsAreHinted checks that a TrueType font loaded from a WOFF, or from a face of a dfont, is hinted as the
+// sfnt it wraps is, with the same bounds and advances.
+func TestWrappedFontsAreHinted(t *testing.T) {
+	roboto := readTestFont(t, "Roboto-Regular.ttf")
+	measure := func(data []byte, index int, hinting Hinting) (hinted bool, bounds []geom.Rect, widths []float32) {
+		t.Helper()
+		tf, err := NewTypefaceFromData(data, index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := NewFont(tf, 13, 1, 0)
+		f.SetHinting(hinting)
+		glyphs := make([]uint16, 0, len("Hamburg"))
+		for _, r := range "Hamburg" {
+			glyphs = append(glyphs, tf.UnicharToGlyph(r))
+		}
+		bounds = make([]geom.Rect, len(glyphs))
+		widths = make([]float32, len(glyphs))
+		f.GlyphBounds(glyphs, bounds)
+		f.GlyphWidths(glyphs, widths)
+		return HintsOutlines(f), bounds, widths
+	}
+	hinted, wantBounds, wantWidths := measure(roboto, 0, HintingFull)
+	_, unhintedBounds, unhintedWidths := measure(roboto, 0, HintingNormal)
+	if !hinted || (slices.Equal(wantBounds, unhintedBounds) && slices.Equal(wantWidths, unhintedWidths)) {
+		t.Fatal("hinting does not change the test glyphs, so nothing is tested")
+	}
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		index int
+	}{
+		{"WOFF", woffWrap(t, roboto), 0},
+		{"dfont", dfontWrap(t, readTestFont(t, "DejaVuSans.subset.ttf"), roboto), 1},
+	} {
+		wrappedHinted, bounds, widths := measure(tc.data, tc.index, HintingFull)
+		if !wrappedHinted || !slices.Equal(bounds, wantBounds) || !slices.Equal(widths, wantWidths) {
+			t.Errorf("%s: hinted %v, bounds %v, widths %v; want hinted, %v, %v", tc.name, wrappedHinted, bounds, widths,
+				wantBounds, wantWidths)
+		}
+	}
+}
+
+// TestUnitsPerEmOutOfRangeIsNotHinted checks that a font whose head table gives units per em outside 16 to 16384 is
+// not hinted: the typeface takes 1000 in their place for everything else it reports, and the hinter would scale by the
+// table's value.
+func TestUnitsPerEmOutOfRangeIsNotHinted(t *testing.T) {
+	roboto := readTestFont(t, "Roboto-Regular.ttf")
+	for _, unitsPerEm := range []uint16{8, 15, 16, 2048, 16384, 16385, 20000} {
+		head := bytes.Clone(rawSfntTable(t, roboto, "head"))
+		binary.BigEndian.PutUint16(head[18:], unitsPerEm)
+		tf, err := NewTypefaceFromData(sfntWithTables(t, roboto, map[string][]byte{"head": head}), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hinted, want := tf.hintFont() != nil, unitsPerEm >= 16 && unitsPerEm <= 16384; hinted != want {
+			t.Errorf("units per em %d: hinted %v, want %v", unitsPerEm, hinted, want)
+		}
 	}
 }
 

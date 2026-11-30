@@ -16,7 +16,8 @@ import (
 )
 
 // Instance is a Font prepared for one size and rendering target: its font and control value programs have been run,
-// and what they left behind is what every glyph program starts from. It is immutable and safe for concurrent use.
+// and the definitions they made and the state the control value program left are what every glyph program starts
+// from. It is immutable and safe for concurrent use.
 type Instance struct {
 	font             *Font
 	functions        []definition
@@ -111,9 +112,12 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 	}
 	// Control values are held in 26.6 already, hence the odd scale.
 	cvtScale := scale >> 6
-	for i, v := range f.cvt {
-		in.cvt[i] = mulFixed(int32(v)*64, cvtScale)
+	scaleControlValues := func() {
+		for i, v := range f.cvt {
+			in.cvt[i] = mulFixed(int32(v)*64, cvtScale)
+		}
 	}
+	scaleControlValues()
 	e := engine{
 		bytecode:     [3][]byte{f.fpgm, f.prep, nil},
 		functions:    in.functions,
@@ -137,6 +141,16 @@ func (f *Font) NewInstance(ppem float32, target Target, mode ClearType) (*Instan
 	if err := e.runProgram(programFont); err != nil {
 		return nil, err
 	}
+	// The control value program starts from what FreeType gives it, whatever the font program wrote outside its
+	// definitions: the default graphics state, the control values as scaled from the font, the storage cleared and the
+	// twilight points at the origin (tt_size_run_prep). The twilight points' flags are left, as FreeType leaves them.
+	// That is 2.13 and 2.15; 2.14 keeps some of the font program's graphics state for a font with no control value
+	// program. Skrifa runs it on from the state the font program left.
+	e.gs.retainedState = newRetainedState(scale, roundedPPEM, target)
+	scaleControlValues()
+	clear(in.storage)
+	clear(in.twilightScaled)
+	clear(in.twilightOriginal)
 	e.work = 0
 	if err := e.runProgram(programControlValue); err != nil {
 		return nil, err

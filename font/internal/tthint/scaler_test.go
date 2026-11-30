@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -395,6 +396,54 @@ func TestScaledComponentOffset(t *testing.T) {
 	// The triangle's first point is its origin, so it lands on the offset.
 	if want := (Point{X: 1000 * 64}); o.Points[0] != want {
 		t.Errorf("component placed at %v, want %v", o.Points[0], want)
+	}
+}
+
+// TestScaledComponentOffsetMeasuredAsFreeType checks that a scaled offset is scaled by the length FreeType measures, by
+// CORDIC, where that is a unit off the exact one: the transform's second column is 32801 long in 16.16 to FreeType, and
+// exactly 32800.4999, so the y offset of 994 units comes to 498 and not 497, and rounded to the grid at 170 pixels per
+// em the component lands a pixel higher. The points are FreeType 2.13.2's.
+func TestScaledComponentOffsetMeasuredAsFreeType(t *testing.T) {
+	const flags = compArgsAreWords | compArgsAreXYValues | compHaveTwoByTwo | compScaledOffset
+	for _, tc := range []struct {
+		want  []Point
+		flags int
+	}{
+		{[]Point{{Y: 5418}, {X: 1088, Y: 5656}, {Y: 5908}}, flags},
+		{[]Point{{Y: 5440}, {X: 1088, Y: 5678}, {Y: 5930}}, flags | compRoundXYToGrid},
+	} {
+		component := binary.BigEndian.AppendUint16(nil, uint16(tc.flags))
+		for _, v := range []int{0, 0, 994, 0x4000, 0x0E05, 0, 0x1CCD} { // glyph, x, y, then xx, yx, xy, yy
+			component = binary.BigEndian.AppendUint16(component, uint16(v))
+		}
+		in, err := compositeTestFont(t, component).NewInstance(170, TargetLCD, ClearTypeClassic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var o Outline
+		if !in.Outline(2, &o) || !slices.Equal(o.Points, tc.want) {
+			t.Errorf("flags %#x: component at %v, want %v", tc.flags, o.Points, tc.want)
+		}
+	}
+}
+
+// TestVectorLength checks the length of vectors as FreeType's FT_Vector_Length measures them, where that is not the
+// exactly rounded length: transform columns, whose components are 2.14 values widened to 16.16, and a vector large
+// enough to be scaled down rather than up first. The lengths are FreeType 2.13.2's and 2.15.0's.
+func TestVectorLength(t *testing.T) {
+	for _, tc := range []struct{ x, y, want int64 }{
+		{29492, 14356, 32801},
+		{120456, 36572, 125885},
+		{51312, 12508, 52815},
+		{-65352, -86068, 108068},
+		{36416, -71116, 79897},
+		{-271142718, -653355813, 707384047},
+		{0, -5, 5},
+		{-7, 0, 7},
+	} {
+		if got := vectorLength(tc.x, tc.y); got != tc.want {
+			t.Errorf("(%d, %d): %d, want %d", tc.x, tc.y, got, tc.want)
+		}
 	}
 }
 

@@ -9,8 +9,6 @@
 
 package tthint
 
-import "math"
-
 const phantomPointCount = 4
 
 // Outline is a hinted glyph outline.
@@ -132,6 +130,12 @@ func (sc *scaler) load(gid, depth int) bool {
 	sc.phantom[1] = Point{X: sc.phantom[0].X + advance}
 	sc.phantom[2] = Point{Y: ascent}
 	sc.phantom[3] = Point{Y: ascent - (ascent - descent)}
+	if sc.in.graphics.target.isGrayscaleClearType() {
+		// FreeType centers the vertical ones on the advance for grayscale ClearType (tt_loader_set_pp), as from 2.14 for
+		// the light target too. Skrifa leaves them at zero for every target.
+		sc.phantom[2].X = advance / 2
+		sc.phantom[3].X = advance / 2
+	}
 	switch {
 	case empty:
 		// A record that declares no contours is an empty glyph, as in FreeType, whatever else it holds. Skrifa reads
@@ -191,16 +195,12 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 	case len(glyph.instructions) != 0:
 		s.original = grow(s.original, len(scaled))
 		copy(s.original, scaled)
-		for i := pointCount; i < len(scaled); i++ {
-			scaled[i] = Point{X: round26(scaled[i].X), Y: round26(scaled[i].Y)}
-		}
+		roundPhantom(scaled[pointCount:])
 		if sc.in.hint(s, unscaled, s.original, scaled, flags, contours, glyph.instructions, false) {
 			copy(sc.phantom[:], scaled[pointCount:])
 		}
 	case !sc.in.loadBackwardCompatibility(sc.s):
-		for i, p := range scaled[pointCount:] {
-			sc.phantom[i] = Point{X: round26(p.X), Y: round26(p.Y)}
-		}
+		roundPhantom(sc.phantom[:])
 	}
 	if pointsStart != 0 {
 		for i := range contours {
@@ -210,14 +210,26 @@ func (sc *scaler) loadSimple(body []byte, contourCount int) bool {
 	return true
 }
 
+// roundPhantom rounds the coordinates of the four phantom points that FreeType rounds once a glyph is to be hinted
+// (TT_Hint_Glyph): the horizontal ones' x and the vertical ones' y. Skrifa rounds both coordinates of all four, which
+// differs where the others are not zero: the vertical ones' x for grayscale ClearType, and whatever a program moved.
+func roundPhantom(phantom []Point) {
+	phantom[0].X = round26(phantom[0].X)
+	phantom[1].X = round26(phantom[1].X)
+	phantom[2].Y = round26(phantom[2].Y)
+	phantom[3].Y = round26(phantom[3].Y)
+}
+
 // componentScale widens a 2.14 transform term to 16.16.
 func componentScale(v int16) int32 { return int32(v) * 4 }
 
 // hypot16 returns the length of a 16.16 vector, which is what a component's offset is scaled by when the font asks for
-// that. FreeType measures it this way. Skrifa uses an older approximation, the longer side plus three eighths of the
-// shorter, which is 3% short for a component turned 45 degrees: half a pixel on an offset of 1000 units at 32 ppem.
+// that, as FreeType measures it (FT_Hypot, vectorLength). That is one unit off the exactly rounded length for some
+// vectors, a unit of offset that rounding the offset to the grid can make a pixel. Skrifa uses an older approximation,
+// the longer side plus three eighths of the shorter, which is 3% short for a component turned 45 degrees: half a pixel
+// on an offset of 1000 units at 32 ppem.
 func hypot16(a, b int32) int32 {
-	return int32(math.Round(math.Hypot(float64(a), float64(b))))
+	return int32(vectorLength(int64(a), int64(b)))
 }
 
 func (sc *scaler) loadComposite(body []byte, depth int) bool {
@@ -316,9 +328,7 @@ func (sc *scaler) loadComposite(body []byte, depth int) bool {
 	copy(s.unscaled, scaled)
 	s.original = grow(s.original, len(scaled))
 	copy(s.original, scaled)
-	for i := phantomStart; i < len(scaled); i++ {
-		scaled[i] = Point{X: round26(scaled[i].X), Y: round26(scaled[i].Y)}
-	}
+	roundPhantom(scaled[phantomStart:])
 	for i := range flags {
 		flags[i] &^= flagTouched
 	}

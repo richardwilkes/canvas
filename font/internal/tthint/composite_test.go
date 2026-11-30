@@ -11,6 +11,7 @@ package tthint
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 )
 
@@ -41,6 +42,16 @@ func triangleFontWithPrep(t *testing.T, prep []byte, programs ...[]byte) *Instan
 // advances, if any, are the glyphs' advance widths, with no side bearings.
 func glyphFont(t *testing.T, prep []byte, advances []uint16, glyphs ...[]byte) *Instance {
 	t.Helper()
+	in, err := glyphTestFont(t, nil, prep, advances, glyphs...).NewInstance(10, TargetLCD, ClearTypeClassic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
+
+// glyphTestFont is the font glyphFont prepares, with fpgm as its font program, before it is prepared.
+func glyphTestFont(t *testing.T, fpgm, prep []byte, advances []uint16, glyphs ...[]byte) *Font {
+	t.Helper()
 	var glyf []byte
 	loca := make([]byte, 4)
 	for _, g := range glyphs {
@@ -56,7 +67,7 @@ func glyphFont(t *testing.T, prep []byte, advances []uint16, glyphs ...[]byte) *
 	binary.BigEndian.PutUint16(maxp[16:], 1)  // twilight points
 	binary.BigEndian.PutUint16(maxp[18:], 1)  // storage
 	binary.BigEndian.PutUint16(maxp[24:], 16) // stack
-	tables := map[string][]byte{"head": head, "maxp": maxp, "glyf": glyf, "loca": loca, "prep": prep}
+	tables := map[string][]byte{"head": head, "maxp": maxp, "glyf": glyf, "loca": loca, "fpgm": fpgm, "prep": prep}
 	tables["cvt "] = []byte{0, 0}
 	if len(advances) != 0 {
 		hhea := make([]byte, 36)
@@ -72,11 +83,7 @@ func glyphFont(t *testing.T, prep []byte, advances []uint16, glyphs ...[]byte) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := font.NewInstance(10, TargetLCD, ClearTypeClassic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return in
+	return font
 }
 
 // TestTargetQueries checks that the questions about the target a size's setup asks are reported by the instance, and
@@ -211,5 +218,88 @@ func TestIPWithoutSecondReference(t *testing.T) {
 	var o Outline
 	if !in.Outline(0, &o) || o.Points[2].Y != 100 {
 		t.Errorf("point 2 at %v, want (0, 100)", o.Points[2])
+	}
+}
+
+// TestControlValueProgramStartsAfresh checks that what the font program writes outside its definitions, to the
+// storage, the control values, the twilight zone or the graphics state, is gone by the time the control value program
+// runs, as FreeType sets them back first, whether or not there is one. Each glyph program would move point 0 of the
+// triangle, or point 2 for the minimum distance, by what was left; FreeType 2.13.2 and 2.15.0 leave the triangle as it
+// is scaled.
+func TestControlValueProgramStartsAfresh(t *testing.T) {
+	optOut := []byte{opPUSHB0 + 1, 4, 3, opINSTCTRL}
+	setMinDistance := []byte{opPUSHB0, 192, opSMD}
+	minDistance := []byte{opSVTCA0, opPUSHB0, 0, opMDAP0, opPUSHB0, 2, opMDRP0 | 8}
+	for _, tc := range []struct {
+		name              string
+		fpgm, prep, glyph []byte
+	}{
+		{
+			name:  "storage",
+			fpgm:  []byte{opPUSHB0 + 1, 0, 64, opWS},
+			prep:  optOut,
+			glyph: []byte{opSVTCA0, opPUSHB0 + 1, 0, 0, opRS, opSHPIX},
+		},
+		{
+			name:  "control values",
+			fpgm:  []byte{opPUSHB0 + 1, 0, 64, opWCVTP},
+			prep:  optOut,
+			glyph: []byte{opSVTCA0, opPUSHB0 + 1, 0, 0, opRCVT, opSHPIX},
+		},
+		{
+			// Twilight point 0 is set a pixel up; the glyph program reads it back and moves its point 0 by it.
+			name:  "twilight zone",
+			fpgm:  []byte{opPUSHB0, 0, opSZP2, opSVTCA0, opPUSHB0 + 1, 0, 64, opSCFS},
+			prep:  optOut,
+			glyph: []byte{opSVTCA0, opPUSHB0 + 2, 0, 0, 0, opSZP2, opGC0, opPUSHB0, 1, opSZP2, opSHPIX},
+		},
+		{name: "minimum distance", fpgm: setMinDistance, prep: optOut, glyph: minDistance},
+		{name: "minimum distance, no control value program", fpgm: setMinDistance, glyph: minDistance},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := glyphTestFont(t, tc.fpgm, tc.prep, nil, testTriangle(tc.glyph)).NewInstance(10, TargetLCD,
+				ClearTypeClassic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var o Outline
+			if want := []Point{{}, {X: 64}, {Y: 64}}; !in.Outline(0, &o) || !slices.Equal(o.Points, want) {
+				t.Errorf("triangle hinted to %v, want %v", o.Points, want)
+			}
+		})
+	}
+}
+
+// TestVerticalPhantomPointsAcross checks where the vertical phantom points sit across, as a program that moves point 0
+// of the triangle by the x of one of them finds: half the advance, in whole units and unrounded, for grayscale
+// ClearType, and zero for the other targets, as in FreeType 2.15.0 (2.13.2 gives the light target zero too).
+func TestVerticalPhantomPointsAcross(t *testing.T) {
+	const pp3, pp4 = 5, 6
+	optOut := []byte{opPUSHB0 + 1, 4, 3, opINSTCTRL}
+	for _, tc := range []struct {
+		want    int32
+		advance uint16
+		target  Target
+		phantom byte
+	}{
+		{160, 500, TargetNormal, pp3}, // 250 units, two pixels and a half
+		{160, 500, TargetLight, pp3},
+		{160, 501, TargetNormal, pp3},
+		{106, 333, TargetNormal, pp4},
+		{0, 500, TargetLCD, pp3},
+		{0, 500, TargetVerticalLCD, pp4},
+		{0, 500, TargetMono, pp3},
+	} {
+		program := []byte{opSVTCA0 + 1, opPUSHB0 + 1, 0, tc.phantom, opGC0, opSHPIX}
+		font := glyphTestFont(t, nil, optOut, []uint16{tc.advance}, testTriangle(program))
+		in, err := font.NewInstance(10, tc.target, ClearTypeClassic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var o Outline
+		if !in.Outline(0, &o) || o.Points[0] != (Point{X: tc.want}) {
+			t.Errorf("target %v, advance %d, point %d: point 0 moved to %v, want x %d", tc.target, tc.advance,
+				tc.phantom, o.Points[0], tc.want)
+		}
 	}
 }

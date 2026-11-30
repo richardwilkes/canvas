@@ -27,7 +27,7 @@
 //   - The font program runs at the size being prepared.
 //   - Limits FreeType applies while running are absent: the cap on the twilight zone, and the loop budget tied to the
 //     glyph count.
-//   - The vertical phantom points come from the OS/2 typographic metrics.
+//   - The vertical phantom points take their heights from the OS/2 typographic metrics.
 //   - ODD and EVEN test the integer bit alone, as FreeType itself now does (it masked the fraction in too, through
 //     2.13.3).
 //
@@ -86,8 +86,16 @@
 //   - SDPVTL on two points that coincide in the original outline sets both vectors without the rotation. Skrifa still
 //     rotates the projection vector (dispatch).
 //   - AA takes its operand off the stack. Skrifa leaves it there (dispatch).
-//   - A component's scaled offset is scaled by the true length of the transform's columns. Skrifa uses an approximation
-//     that is short for a rotated component (hypot16).
+//   - A component's scaled offset is scaled by the length of the transform's columns as FreeType measures it, by
+//     CORDIC, which is a unit off the exact length for some (vectorLength). Skrifa uses an approximation that is short
+//     for a rotated component (hypot16).
+//   - The control value program starts from the default graphics state, the control values as scaled from the font,
+//     the storage cleared and the twilight points at the origin, whatever the font program wrote outside its
+//     definitions. Skrifa runs it on from the state the font program left (NewInstance).
+//   - The vertical phantom points sit half the advance across for TargetNormal and TargetLight, as FreeType places
+//     them for grayscale ClearType, and only the coordinates FreeType rounds are rounded before a program runs: the
+//     horizontal ones' x and the vertical ones' y. Skrifa puts them at zero across for every target, and rounds both
+//     coordinates of all four (roundPhantom).
 //   - A control value program that sets bit 1 of the instruction control flags as well as bit 2 leaves glyphs in
 //     backward compatibility mode, and the loader treats them so (hdmx, phantom points): FreeType decides the mode
 //     from the default state then. Skrifa's loader reads bit 2 as the program left it (glyphBackwardCompatibility).

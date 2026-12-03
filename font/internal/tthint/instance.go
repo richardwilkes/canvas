@@ -287,6 +287,7 @@ func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags [
 		points:   scaled,
 		flags:    flags,
 		contours: contours,
+		vPhantom: len(scaled) - 2,
 	}
 	e.setLoopLimit()
 	// An error here is the font's, and the outline is used as far as its program got, phantom points included.
@@ -295,6 +296,9 @@ func (in *Instance) hint(s *scratch, unscaled, original, scaled []Point, flags [
 	s.cvtWritten = e.cvtScratch == nil
 	s.storageWritten = e.storageScratch == nil
 	s.queries |= e.queries
+	if e.gs.zones[zoneGlyph].vPhantomRead && e.gs.target.isSmooth() {
+		s.queries |= QueriedGrayscaleClearType
+	}
 	s.mode = loadModeNative
 	if e.gs.backwardCompatibility {
 		s.mode = loadModeCompatible

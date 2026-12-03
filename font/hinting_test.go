@@ -659,6 +659,39 @@ func TestGlyphBoundsHoldGrayscale(t *testing.T) {
 			}
 		}
 	})
+	t.Run("vertical phantom point", func(t *testing.T) {
+		// 'A' shifts point 1 by the x of point 5, the top vertical phantom point, which FreeType places half the
+		// advance across for grayscale and at zero for LCD (PUSHB 1 5; GC[0]; SHPIX), and the prep leaves backward
+		// compatibility so the shift is kept (PUSHB 4 3; INSTCTRL). Neither asks GETINFO anything.
+		data := readTestFont(t, "hinted.ttf")
+		move := []byte{0x00, 0xB1, 2, 0, 0x3E}
+		if !bytes.Contains(data, move) {
+			t.Fatal("the program of 'A' is not in hinted.ttf")
+		}
+		data = bytes.Replace(data, move, []byte{0xB1, 1, 5, 0x46, 0x38}, 1)
+		data = sfntWithTables(t, data, map[string][]byte{"prep": {0xB1, 4, 3, 0x8E}})
+		tf, err := NewTypefaceFromData(data, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := targetTestFont(tf, size)
+		gid := tf.UnicharToGlyph('A')
+		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect()
+		gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect()
+		if containsRect(lcd, gray) {
+			t.Fatalf("hinted for grayscale %v, for LCD %v: nothing is tested", gray, lcd)
+		}
+		var bounds [1]geom.Rect
+		f.GlyphBounds([]uint16{gid}, bounds[:])
+		var measured geom.Rect
+		f.MeasureText([]byte{byte(gid), byte(gid >> 8)}, TextEncodingGlyphID, &measured, nil)
+		ink := HintedInkBounds(f, []uint16{gid}, []geom.Point{{}})
+		for name, r := range map[string]geom.Rect{"GlyphBounds": bounds[0], "MeasureText": measured, "HintedInkBounds": ink} {
+			if !containsRect(r, gray) || !containsRect(r, lcd) {
+				t.Errorf("%s gave %v, want it to hold %v for LCD and %v for grayscale", name, r, lcd, gray)
+			}
+		}
+	})
 	t.Run("not vertical", func(t *testing.T) {
 		// The vertical subtest of TestHintedInkForOtherTargets: control value 0 moves for vertical LCD alone.
 		tf := targetTestTypeface(t, []byte{0xB8, 0x01, 0x00, 0x88, 0x58, 0xB9, 0, 0, 0x05, 0xDC, 0x70, 0x59})

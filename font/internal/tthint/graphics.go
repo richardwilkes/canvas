@@ -32,9 +32,9 @@ func (t Target) isGrayscaleClearType() bool { return t == TargetNormal || t == T
 
 func (t Target) isVerticalLCD() bool { return t == TargetVerticalLCD }
 
-// TargetQueries are the questions about the rendering target that a glyph's hinting asked (GETINFO) and that the smooth
-// targets answer differently. Instructions see nothing else of the target, so the smooth targets hint a glyph that
-// asked none of them alike.
+// TargetQueries are the questions about the rendering target that a glyph's hinting asked (GETINFO, or reading a
+// vertical phantom point, whose x is the target's) and that the smooth targets answer differently. Instructions see
+// nothing else of the target, so the smooth targets hint a glyph that asked none of them alike.
 type TargetQueries uint8
 
 // The possible TargetQueries bits.
@@ -42,7 +42,7 @@ const (
 	// QueriedVerticalLCD is asking whether subpixels are vertical, which TargetVerticalLCD alone answers yes.
 	QueriedVerticalLCD TargetQueries = 1 << iota
 	// QueriedGrayscaleClearType is asking whether ClearType renders in grayscale, which TargetNormal and TargetLight
-	// answer yes.
+	// answer yes, or reading a vertical phantom point, which they place half the advance across.
 	QueriedGrayscaleClearType
 )
 
@@ -215,6 +215,13 @@ type zone struct {
 	points   []Point
 	flags    []uint8
 	contours []uint16
+	// vPhantom is the index of the first of the two vertical phantom points the glyph zone ends with, 0 in the
+	// twilight zone, which has none. FreeType places their x by target (tt_loader_set_pp), so a program that reads
+	// them asks about the target as GETINFO does, and vPhantomRead records that it did. It sees only what the
+	// accessors below read, so code that indexes points, original or unscaled directly must stay off those two points,
+	// as IUP's loops do by walking the contours alone.
+	vPhantom     int
+	vPhantomRead bool
 }
 
 type graphicsState struct {
@@ -340,6 +347,7 @@ func (z *zone) point(index int) Point {
 	if index < 0 || index >= len(z.points) {
 		fail(errInvalidPointIndex)
 	}
+	z.noteVPhantom(index)
 	return z.points[index]
 }
 
@@ -347,6 +355,7 @@ func (z *zone) pointRef(index int) *Point {
 	if index < 0 || index >= len(z.points) {
 		fail(errInvalidPointIndex)
 	}
+	z.noteVPhantom(index)
 	return &z.points[index]
 }
 
@@ -354,6 +363,7 @@ func (z *zone) originalPoint(index int) Point {
 	if index < 0 || index >= len(z.original) {
 		fail(errInvalidPointIndex)
 	}
+	z.noteVPhantom(index)
 	return z.original[index]
 }
 
@@ -361,6 +371,7 @@ func (z *zone) originalRef(index int) *Point {
 	if index < 0 || index >= len(z.original) {
 		fail(errInvalidPointIndex)
 	}
+	z.noteVPhantom(index)
 	return &z.original[index]
 }
 
@@ -368,7 +379,15 @@ func (z *zone) unscaledPoint(index int) Point {
 	if index < 0 || index >= len(z.unscaled) {
 		return Point{}
 	}
+	z.noteVPhantom(index)
 	return z.unscaled[index]
+}
+
+// noteVPhantom records a read of a vertical phantom point, whose x depends on the target.
+func (z *zone) noteVPhantom(index int) {
+	if z.vPhantom != 0 && index >= z.vPhantom {
+		z.vPhantomRead = true
+	}
 }
 
 func (z *zone) contour(index int) int {

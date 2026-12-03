@@ -188,8 +188,8 @@ func (in *Instance) getScratch() *scratch {
 }
 
 // putScratch gives s back to the pool, without the references its engine holds to the instance's tables (its scaled
-// control values, storage, and function and instruction definitions), which would otherwise keep those, though not the instance itself,
-// alive as long as the pool holds s.
+// control values, storage, and function and instruction definitions), which would otherwise keep those, though not the
+// instance itself, alive as long as the pool holds s.
 func (in *Instance) putScratch(s *scratch) {
 	s.engine = engine{}
 	in.font.scratch.Put(s)

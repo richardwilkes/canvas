@@ -120,11 +120,11 @@
 // contours read as an empty glyph (NewFont, glyphData, load); and IP with rp2 out of range moving its points as if it
 // had none to scale by, where Skrifa skips it (opIP).
 //
-// And some guard against fonts that are damaged or hostile. The budget of a run counts the work of its instructions
-// and not only their number, along with the copies a glyph program needs, and the programs of a glyph's components
-// share one (charge). A glyph has no more contours
-// than it may have points (loadSimple). A component placed by matching points may only name points that have been
-// loaded (loadComposite). And a size that rounds to zero, or whose scale does not fit, is refused (NewInstance).
+// And some guard against fonts that are damaged or hostile. The budget of a run counts the work of its instructions and
+// not only their number, along with the copies a glyph program needs, and the programs of a glyph's components share
+// one (charge). A glyph has no more contours than it may have points (loadSimple). A component placed by matching
+// points may only name points that have been loaded (loadComposite). And a size that rounds to zero, or whose scale
+// does not fit, is refused (NewInstance).
 //
 // Variable fonts are not handled: a Font reports HasVariations and the caller is expected not to hint an instance
 // away from the default.

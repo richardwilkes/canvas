@@ -398,7 +398,8 @@ func (st *strike) glyphInk(size *hintedSize, gid uint16, mask uint8, others *oth
 // lcdInk returns gid's control box at size, which is prepared for LCD, and the ink the glyph has where it is drawn for
 // those of the other targets in mask whose question its programs or the size's setup asked.
 //
-// Instructions see nothing of the target but the answers to two questions, so a glyph comes out the same for every
+// Instructions see the target only through two questions (tthint.TargetQueries), where reading a vertical phantom
+// point, which FreeType places by target, counts as asking the grayscale one, so a glyph comes out the same for every
 // smooth target unless one was asked; the setup of many shipped fonts asks. For a glyph that asked, the ink for the
 // target that answers differently is the glyph hinted for it, or unhinted where the font cannot be hinted for that
 // target at the size. The ink for each target is kept with the box, so it is computed once, and the other targets'

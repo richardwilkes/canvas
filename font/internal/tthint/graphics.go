@@ -217,9 +217,10 @@ type zone struct {
 	contours []uint16
 	// vPhantom is the index of the first of the two vertical phantom points the glyph zone ends with, 0 in the
 	// twilight zone, which has none. FreeType places their x by target (tt_loader_set_pp), so a program that reads
-	// them asks about the target as GETINFO does, and vPhantomRead records that it did. It sees only what the
-	// accessors below read, so code that indexes points, original or unscaled directly must stay off those two points,
-	// as IUP's loops do by walking the contours alone.
+	// them asks about the target as GETINFO does, and vPhantomRead records that it reached them. That counts a move as
+	// well as a read, since the accessors serve both, which only ever costs a needless second hinting. It sees only
+	// what the accessors below reach, so code that indexes points, original or unscaled directly must stay off those
+	// two points, as IUP's loops do by walking the contours alone.
 	vPhantom     int
 	vPhantomRead bool
 }
@@ -383,7 +384,7 @@ func (z *zone) unscaledPoint(index int) Point {
 	return z.unscaled[index]
 }
 
-// noteVPhantom records a read of a vertical phantom point, whose x depends on the target.
+// noteVPhantom records a read or a move of a vertical phantom point, whose x depends on the target.
 func (z *zone) noteVPhantom(index int) {
 	if z.vPhantom != 0 && index >= z.vPhantom {
 		z.vPhantomRead = true

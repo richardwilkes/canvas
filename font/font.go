@@ -17,10 +17,11 @@ import (
 	"github.com/richardwilkes/canvas/stroke"
 )
 
-// Hinting selects the requested hinting level. Every level is accepted and recorded, but none is honored: rendering
-// here is always unhinted with linear metrics, and no lane reads the recorded level. It therefore stays out of the
-// scaler rec, where it would only fragment strikes that render identically (the treatment SetEmbeddedBitmaps and
-// SetEmbolden get).
+// Hinting selects the requested hinting level. Only HintingFull is honored: it grid-fits glyphs with the typeface's
+// TrueType instructions (see hinting.go), vertically, and horizontally too for the fonts that ask for it. The other
+// levels, including the default HintingNormal, draw the
+// outlines as designed, with linear metrics. Under HintingFull the advances are the hinter's, in whole pixels, unless
+// linear metrics are asked for (SetLinearMetrics).
 type Hinting uint8
 
 // Hinting values.
@@ -130,15 +131,18 @@ func (f *Font) setFlag(mask uint8, on bool) {
 	}
 }
 
-// SetForceAutoHinting sets whether auto-hinting is forced (recorded, never honored: there is no hinter here, so the
-// request stays out of the scaler rec).
+// SetForceAutoHinting sets whether auto-hinting is forced (recorded, never honored: there is no auto-hinter here, only
+// the TrueType interpreter HintingFull runs, so the request stays out of the scaler rec).
 func (f *Font) SetForceAutoHinting(on bool) { f.setFlag(flagForceAutoHinting, on) }
 
 // ForceAutoHinting reports whether auto-hinting is forced.
 func (f *Font) ForceAutoHinting() bool { return f.flags&flagForceAutoHinting != 0 }
 
-// SetLinearMetrics sets whether font and glyph metrics are requested to be linearly scalable. Rendering here is always
-// unhinted, so the request only enters the scaler rec (and therefore the strike key); it changes no metric.
+// SetLinearMetrics sets whether glyph advances are requested to be linearly scalable: the design advance at the
+// requested size, whatever hinting does to the glyph. It is off by default, and matters only where glyphs are hinted
+// (HintingFull): there, without it, an advance is the one the hinter reports, rounded to a whole pixel, which keeps
+// the spacing right for a font hinted at a rounded size but makes layout depend on the size and on the hinting. Set it
+// to have hinting change nothing but the glyphs' shapes.
 func (f *Font) SetLinearMetrics(on bool) { f.setFlag(flagLinearMetrics, on) }
 
 // LinearMetrics reports whether linearly scalable font and glyph metrics are requested.
@@ -175,8 +179,7 @@ func (f *Font) SetBaselineSnap(on bool) { f.setFlag(flagBaselineSnap, on) }
 // BaselineSnap reports whether the baseline of horizontal text is snapped to whole pixels.
 func (f *Font) BaselineSnap() bool { return f.flags&flagBaselineSnap != 0 }
 
-// SetHinting sets the requested hinting level (recorded, never honored: the library is always unhinted with linear
-// metrics, so the level stays out of the scaler rec — see Hinting).
+// SetHinting sets the requested hinting level. Only HintingFull changes rendering; see Hinting.
 func (f *Font) SetHinting(h Hinting) { f.hinting = h }
 
 // Hinting returns the recorded hinting.
@@ -236,6 +239,9 @@ func (f *Font) glyphsFromText(text []byte, encoding TextEncoding) []uint16 {
 
 // MeasureText returns the advance width of the text, optionally its joined glyph bounds, with paint (stroke style and
 // path effect) applied to the bounds as the scaler does. text is raw bytes in the given encoding; paint may be nil.
+//
+// Hinted subpixel text is measured as it is drawn on a horizontally striped display and where LCD is refused; on a
+// vertically striped one hinting can put a glyph's ink outside these bounds, as it can outside Skia's.
 func (f *Font) MeasureText(text []byte, encoding TextEncoding, bounds *geom.Rect, paint *stroke.PaintSpec) float32 {
 	glyphs := f.glyphsFromText(text, encoding)
 	if len(glyphs) == 0 {
@@ -315,7 +321,7 @@ func (f *Font) setupForAsPaths(paint *ScalerPaint) float32 {
 }
 
 // GetFontBounds returns the typeface's bounds mapped through the font's text matrix (scale by (size*scaleX, size), then
-// skew by skewX).
+// skew by skewX). These are the design bounds: a hinted glyph's ink can lie outside them (see HintsOutlines).
 func GetFontBounds(f *Font) geom.Rect {
 	var m geom.Matrix
 	m.SetScale(f.size*f.scaleX, f.size)
@@ -327,9 +333,16 @@ func GetFontBounds(f *Font) geom.Rect {
 }
 
 // DrawTextPositions fills out with successive glyph origins from a no-device strike (actual size, no canonicalization),
-// starting at origin. It writes min(len(glyphs), len(out)) origins, as the sibling GetPos does.
+// starting at origin. It writes min(len(glyphs), len(out)) origins, as the sibling GetPos does. The advances are the
+// ones measuring reports, hinted ones included, so text is drawn as wide as it was measured. Text too large for the
+// glyph cache is drawn as unhinted paths and measured linear, so it is laid out linear. Hairline text is too, but that
+// takes the paint to know, which is not given here: its advances are the hinted ones. Skia's draw_text_positions has
+// the same gap, building its strike from the font alone, and a text blob is positioned before any paint is known.
 func DrawTextPositions(f *Font, glyphs []uint16, origin geom.Point, out []geom.Point) {
 	st := strike{t: f.typeface, size: f.size, scaleX: f.scaleX, skewX: f.skewX, frameWidth: -1}
+	if !shouldDrawAsPath(nil, f) {
+		st.setHinting(f)
+	}
 	sum := origin
 	n := min(len(glyphs), len(out))
 	for i := range n {
@@ -355,6 +368,9 @@ func (f *Font) GetPos(glyphs []uint16, pos []geom.Point, origin geom.Point) {
 }
 
 // GlyphBounds fills bounds with the per-glyph bounds in source space (unpainted).
+//
+// Hinted subpixel text is measured as it is drawn on a horizontally striped display and where LCD is refused; on a
+// vertically striped one hinting can put a glyph's ink outside these bounds, as it can outside Skia's.
 func (f *Font) GlyphBounds(glyphs []uint16, bounds []geom.Rect) {
 	st, strikeToSourceScale := makeCanonicalized(f, nil)
 	n := min(len(glyphs), len(bounds))
@@ -372,6 +388,9 @@ func (f *Font) GlyphBounds(glyphs []uint16, bounds []geom.Rect) {
 
 // GlyphBoundsWithPaint fills bounds with the per-glyph bounds in source space with the paint's style applied (the
 // glyphrun_source_bounds tight fallback).
+//
+// Hinted subpixel text is measured as it is drawn on a horizontally striped display and where LCD is refused; on a
+// vertically striped one hinting can put a glyph's ink outside these bounds, as it can outside Skia's.
 func GlyphBoundsWithPaint(f *Font, glyphs []uint16, paint *stroke.PaintSpec, bounds []geom.Rect) {
 	st, strikeToSourceScale := makeCanonicalized(f, paint)
 	n := min(len(glyphs), len(bounds))

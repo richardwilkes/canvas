@@ -17,4 +17,10 @@ the same files could be parsed by both the Go port and the since-removed C refer
   Skia's test resources at the pinned m142 checkout (`resources/fonts`; Skia's `gm/colrv1.cpp` documents the
   codepoint→test-case groups, e.g. U+F0100… gradients, U+F0A00… composite modes, U+F1100… paint-graph cycles).
 
+This one is generated here, by `mkhinted.py` (fontTools):
+
+- `hinted.ttf` — two glyphs, 'A', whose TrueType program moves its top point to a control value 400 units above the
+  font's bounding box, so that its hinted ink lies past the font's bounds as some shipped fonts' does, and 'B', whose
+  program does so only when hinted for grayscale.
+
 They are test inputs only and are not part of the shipped library.

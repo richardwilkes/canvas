@@ -87,11 +87,10 @@ func ReleaseGlyphRunBuilder(b *GlyphRunBuilder) {
 
 // glyphRunSourceBounds computes the source bounds of a glyph run (no RSXform case). paint may be nil.
 func glyphRunSourceBounds(f *font.Font, paint *stroke.PaintSpec, glyphs []uint16, positions []geom.Point) geom.Rect {
-	fontBounds := font.GetFontBounds(f)
-	if fontBounds.IsEmpty() {
+	var bounds geom.Rect
+	if fontBounds := font.GetFontBounds(f); fontBounds.IsEmpty() {
 		// Empty font bounds are likely a font bug. TightBounds has a better chance of producing useful results in this
 		// case: per-glyph bounds (paint applied) offset by each position.
-		var bounds geom.Rect
 		glyphBounds := make([]geom.Rect, len(glyphs))
 		font.GlyphBoundsWithPaint(f, glyphs, paint, glyphBounds)
 		for i, r := range glyphBounds {
@@ -99,16 +98,66 @@ func glyphRunSourceBounds(f *font.Font, paint *stroke.PaintSpec, glyphs []uint16
 				bounds.Join(r.Offset(positions[i].X, positions[i].Y))
 			}
 		}
+	} else {
+		// Use conservative bounds. All glyphs have a box of fontBounds size.
+		bounds = boundsOrEmptyPoints(positions)
+		bounds.Left += fontBounds.Left
+		bounds.Top += fontBounds.Top
+		bounds.Right += fontBounds.Right
+		bounds.Bottom += fontBounds.Bottom
+	}
+	bounds.Join(hintedRunSlack(f, paint, glyphs, positions))
+	return bounds
+}
+
+// hintedRunSlack returns what bounds of a run of f's glyphs at the given positions, measured as hinted, must join to
+// cover the ink drawing puts down: empty for a font that is not hinted (font.HintsOutlines).
+//
+// Measuring hints the glyphs at the font's size for its edging. Drawing hints them for the target it picks, whose ink
+// HintedInkBounds covers, outset by the pixel the LCD filter spills past a filled glyph's mask (outsetHintedInk). And
+// it draws them unhinted wherever it does not hint: a hairline paint, a size drawn as paths, a matrix that is not an
+// upright uniform scale, a target the font cannot be hinted for at the size. The font's bounds at each position stand
+// for those, as they do for a run that is not measured. A font whose bounds are empty has each glyph's own unhinted
+// bounds instead, with paint, as a run of such a font is bounded where it is not hinted.
+//
+// Under a uniform scale drawing hints the glyphs for the device size, which a run's bounds, built before any matrix is
+// known, cannot measure. Hinting there can push a glyph past the font's box scaled to that size (consola's shade
+// glyphs, U+2591-2593, at 1.5x and 0.75x), so these bounds do not always cover it. Skia's text blob bounds have the
+// same gap: they come from SkFont, measured without a device, while its FreeType backend hints for the device size.
+func hintedRunSlack(f *font.Font, paint *stroke.PaintSpec, glyphs []uint16, positions []geom.Point) geom.Rect {
+	if !font.HintsOutlines(f) {
+		return geom.Rect{}
+	}
+	bounds := outsetHintedInk(font.HintedInkBounds(f, glyphs, positions))
+	if fontBounds := font.GetFontBounds(f); !fontBounds.IsEmpty() {
+		r := boundsOrEmptyPoints(positions)
+		r.Left += fontBounds.Left
+		r.Top += fontBounds.Top
+		r.Right += fontBounds.Right
+		r.Bottom += fontBounds.Bottom
+		bounds.Join(r)
 		return bounds
 	}
-
-	// Use conservative bounds. All glyphs have a box of fontBounds size.
-	bounds := boundsOrEmptyPoints(positions)
-	bounds.Left += fontBounds.Left
-	bounds.Top += fontBounds.Top
-	bounds.Right += fontBounds.Right
-	bounds.Bottom += fontBounds.Bottom
+	unhinted := *f
+	unhinted.SetHinting(font.HintingNormal)
+	glyphBounds := make([]geom.Rect, len(glyphs))
+	font.GlyphBoundsWithPaint(&unhinted, glyphs, paint, glyphBounds)
+	for i, r := range glyphBounds[:min(len(glyphBounds), len(positions))] {
+		if !r.IsEmpty() {
+			bounds.Join(r.Offset(positions[i].X, positions[i].Y))
+		}
+	}
 	return bounds
+}
+
+// outsetHintedInk outsets the ink of hinted glyphs by a pixel all round, the coverage the LCD filter spills past a
+// filled glyph's mask on an LCD device, which measuring without a device leaves out. The font's bounds are wide enough
+// for that fringe; the outline of one glyph is not.
+func outsetHintedInk(ink geom.Rect) geom.Rect {
+	if ink.IsEmpty() {
+		return ink
+	}
+	return ink.Outset(1, 1)
 }
 
 // boundsOrEmptyPoints computes the bounding box over pts: empty if any coordinate is non-finite.

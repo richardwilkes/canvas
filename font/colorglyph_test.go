@@ -631,6 +631,79 @@ func TestUndrawableStrikeIsMeasuredAsAnOutline(t *testing.T) {
 	})
 }
 
+// TestOutlineOfFaceWithStrikesIsMeasuredAsAnOutline checks that measuring a glyph of a face with bitmap strikes, drawn
+// through the outline lane, gives the outline's bounds rather than the strike's, which the extents lookup answers
+// from first, and that the lane is learned once for a size rather than at every measurement.
+func TestOutlineOfFaceWithStrikesIsMeasuredAsAnOutline(t *testing.T) {
+	square := image.NewRGBA(image.Rect(0, 0, 40, 40))
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, square, nil); err != nil {
+		t.Fatal(err)
+	}
+	data := readTestFont(t, "Roboto-Regular.ttf")
+	outlineOnly, err := NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid := outlineOnly.UnicharToGlyph('H')
+	strike := synthSbixTable(outlineOnly.nGlyphs, int(gid), 64, "jpg ", jpg.Bytes())
+	withStrike, err := NewTypefaceFromData(sfntWithTables(t, data, map[string][]byte{"sbix": strike}), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext, ok := withStrike.faceGlyphExtents(opentype.GID(gid)); !ok || ext.Width == 0 {
+		t.Fatal("the strike reports no extents; the case proves nothing")
+	}
+	bounds := func(tf *Typeface) geom.Rect {
+		f := NewFont(tf, 20, 1, 0)
+		f.SetHinting(HintingNormal)
+		var r [1]geom.Rect
+		f.GlyphBounds([]uint16{gid}, r[:])
+		return r[0]
+	}
+	if got, want := bounds(withStrike), bounds(outlineOnly); got != want || want.IsEmpty() {
+		t.Errorf("'H' measured at %v, want the outline's %v", got, want)
+	}
+	f := NewFont(withStrike, 20, 1, 0)
+	first, _ := makeCanonicalized(f, nil)
+	second, _ := makeCanonicalized(f, nil)
+	if first.laneGlyph(gid) != second.laneGlyph(gid) {
+		t.Error("a second measurement learned the glyph's lane again")
+	}
+}
+
+// TestFaceWithStrikesIsMeasuredPastInt16 checks that glyphs of a typeface with bitmap strikes, drawn from either lane,
+// are measured past the int16 edges the drawing strike's glyph rects are clamped to, as a typeface without strikes is.
+func TestFaceWithStrikesIsMeasuredPastInt16(t *testing.T) {
+	data := readTestFont(t, "Roboto-Regular.ttf")
+	outlineOnly, err := NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid := outlineOnly.UnicharToGlyph('H')
+	strike := synthSbixTable(outlineOnly.nGlyphs, int(gid), 64, "jpg ", []byte{0})
+	withStrike, err := NewTypefaceFromData(sfntWithTables(t, data, map[string][]byte{"sbix": strike}), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounds := func(tf *Typeface, gid uint16, scaleX, skewX float32) geom.Rect {
+		f := NewFont(tf, 20, scaleX, skewX)
+		var r [1]geom.Rect
+		f.GlyphBounds([]uint16{gid}, r[:])
+		return r[0]
+	}
+	// Skewed 1000 to one, 'H' reaches about 45,000 px left of the origin at the canonical 64 px.
+	if got, want := bounds(withStrike, gid, 1, 1000), bounds(outlineOnly, gid, 1, 1000); got != want ||
+		want.Left > -32768*20/64 {
+		t.Errorf("skewed 'H' measured at %v, want the outline's %v", got, want)
+	}
+	tf := loadColorTypeface(t, "sbix.ttf")
+	smile := tf.UnicharToGlyph(smiley)
+	if got := bounds(tf, smile, 4000, 0); got.Width() <= 65535*20.0/64 {
+		t.Errorf("emoji stretched 4000 times measured at %v, want wider than the uint16 width", got)
+	}
+}
+
 func TestEmbeddedBitmapsFlagDoesNotGateTheBitmapLane(t *testing.T) {
 	// Embedded bitmap strikes are always used when present: the embeddedBitmaps request can neither enable nor suppress
 	// the lane, and it stays out of the scaler rec. Both halves are pinned here.

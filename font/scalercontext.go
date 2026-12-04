@@ -9,8 +9,9 @@
 
 // The drawing-strike scaler: the rec built by MakeRecAndEffects (font + paint + device matrix), the glyph
 // metrics/path/image generation, and the strike-level mask filter application. There is exactly one glyph host: the
-// typeface's sfnt outlines through go-text/typesetting, rendered by the raster package — the unhinted FreeType-style
-// recipe. The color glyph lanes use the same host: COLRv0 layers filled as device-space paths with CPAL/foreground
+// typeface's sfnt outlines through go-text/typesetting, rendered by the raster package — the FreeType-style recipe,
+// unhinted unless HintingFull runs the font's instructions (hinting.go). The color glyph lanes use the same host:
+// COLRv0 layers filled as device-space paths with CPAL/foreground
 // colors, COLRv1 paint graphs (colorglyph_v1.go), and sbix/CBDT PNG strikes decoded and scaled through the image
 // shader, all into ARGB32 masks.
 //
@@ -24,15 +25,17 @@
 // survive the styled-path lane, the only lane that recomputes bounds from the path. A8 masks stay linear coverage: only
 // LCD16 recs carry a luminance color (LumBits) and get the pre-blend, since keying every rec on the canonical color
 // would fragment strikes with no pixel difference. The device gamma and contrast are process-wide (maskgamma.go), not
-// per rec. Embolden (fake bold), the embedded-bitmap request, and the
-// hinting level are recorded on the Font but have no lane here (there is no synthetic-bold generator, bitmap strikes
-// are decoded whenever the typeface carries them, and rendering is always unhinted), so none of them reaches the rec:
-// keying strikes on a request that changes no pixel would only fragment the cache.
+// per rec. Embolden (fake bold) and the embedded-bitmap request are recorded on the Font but have no lane here (there
+// is no synthetic-bold generator, and bitmap strikes are decoded whenever the typeface carries them), so neither
+// reaches the rec: keying strikes on a request that changes no pixel would only fragment the cache. The hinting level
+// reaches it only as recFlagHinted.
 
 package font
 
 import (
 	"math"
+	"sync/atomic"
+	"weak"
 
 	tsfont "github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/font/opentype"
@@ -56,6 +59,7 @@ const (
 	recFlagLCDBGROrder   = 1 << 5 // BGR LCD subpixel order: else RGB
 	recFlagGenA8FromLCD  = 1 << 6 // filter the path-generated A8 as the LCD lane would
 	recFlagAliased       = 1 << 7 // rasterize hard-edged coverage: EdgingAlias
+	recFlagHinted        = 1 << 8 // grid-fit outlines with the typeface's instructions (see hinting.go)
 )
 
 // PixelGeometry describes the destination's subpixel layout, with the same ordinals as surface.PixelGeometry (the font
@@ -241,7 +245,14 @@ func MakeRecAndEffects(f *Font, paint *ScalerPaint, deviceMatrix *geom.Matrix, p
 	if f.flags&flagBaselineSnap != 0 {
 		rec.Flags |= recFlagBaselineSnap
 	}
-	// The requested hinting level deliberately stays out of the rec (see the file comment and Hinting).
+	// Only a hinting level that changes pixels enters the rec, and only where it changes them: the others, and a strike
+	// that would not be hinted anyway (see hintedSizeFor), must not be split from strikes that hold the same masks.
+	if f.hinting == HintingFull && f.typeface.hintFont() != nil {
+		single := rec.singleMatrix()
+		if hintedSizeFor(f.typeface, &rec, &single) != nil {
+			rec.Flags |= recFlagHinted
+		}
+	}
 
 	// The paint color enters the rec (and the strike key) only when the typeface's glyph masks may paint with it, so
 	// ordinary fonts never fragment strikes per color.
@@ -376,12 +387,17 @@ type ScalerContext struct {
 	pathEffect stroke.PathEffect
 	maskFilter maskfilter.MaskFilter
 	typeface   *Typeface
+	// hinterRef is the prepared size, held weakly (hinter).
+	hinterRef  atomic.Pointer[weak.Pointer[hintedSize]]
+	pending    pendingOutline
 	rec        ScalerRec
 	single     geom.Matrix // cached rec.singleMatrix()
+	hintKey    hintKey     // the prepared size outlines are hinted with, when hints is set (hinter)
 	strikePpem uint16      // requested bitmap-strike ppem derived from the y scale
 	// generateImageFromPath: styled glyphs must render through their (styled) path.
 	generateImageFromPath bool
 	isSing                bool // cached rec.singular()
+	hints                 bool // outlines are drawn hinted
 }
 
 // NewScalerContext builds a scaler context for the rec and effects.
@@ -391,17 +407,33 @@ func NewScalerContext(typeface *Typeface, rec ScalerRec, effects ScalerEffects) 
 	if effects.MaskFilter == nil && rec.Format == MaskLCD16 {
 		preBlend = getMaskPreBlend(rec.LumBits)
 	}
-	return &ScalerContext{
+	single := rec.singleMatrix()
+	var hinter *hintedSize
+	if ok {
+		hinter = hinterFor(typeface, &rec, &single)
+	}
+	var key hintKey
+	if hinter != nil {
+		key = hinter.key
+	}
+	c := &ScalerContext{
 		rec:                   rec,
 		typeface:              typeface,
+		hints:                 hinter != nil,
+		hintKey:               key,
 		pathEffect:            effects.PathEffect,
 		maskFilter:            effects.MaskFilter,
 		generateImageFromPath: rec.FrameWidth >= 0 || effects.PathEffect != nil,
 		preBlend:              preBlend,
-		single:                rec.singleMatrix(),
+		single:                single,
 		isSing:                !ok,
 		strikePpem:            strikePpemFor(scale.Y),
 	}
+	if hinter != nil {
+		ref := weak.Make(hinter)
+		c.hinterRef.Store(&ref)
+	}
+	return c
 }
 
 // strikePpemFor computes the requested bitmap-strike size: the y scale is quantized to 26.6 (truncating) and compared
@@ -450,6 +482,9 @@ func (c *ScalerContext) generatePath(gid uint16) *path.Path {
 	if t.face == nil || t.upem <= 0 || int(gid) >= t.nGlyphs || c.isSing {
 		return nil
 	}
+	if p := c.hintedPath(gid); p != nil {
+		return p
+	}
 	return glyphOutlinePath(t, gid, c.mapDesignPoint)
 }
 
@@ -471,7 +506,9 @@ type glyphMetrics struct {
 }
 
 // generateMetrics computes a glyph's metrics through its lane: the COLR bounds, the bitmap-strike quad, or the outline
-// control box, plus the linear advance through the single matrix (unhinted; bitmap-font advances stay linear too).
+// control box, plus the advance: the linear one through the single matrix, unless the strike is hinted without linear
+// metrics and the glyph is drawn through the outline lane, when it is the hinted one (see hinting.go). Color and
+// bitmap-strike glyphs keep the linear advance, whatever the rest of their typeface does.
 func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 	var mx glyphMetrics
 	gid := packedID.GlyphID()
@@ -481,6 +518,15 @@ func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 	advVec := c.single.MapVector(geom.Pt(adv, 0))
 	mx.advanceX = advVec.X
 	mx.advanceY = advVec.Y
+	// The outline lane is the only one hinted, so it alone takes the hinted advance. A hinted strike is an upright
+	// uniform scale, so its advance is along x.
+	hintAdvance := func() {
+		if c.hints && c.rec.Flags&recFlagLinearMetrics == 0 {
+			if hinted, ok := c.hintedBox(gid).hintedAdvance(); ok {
+				mx.advanceX = hinted
+			}
+		}
+	}
 
 	// COLR lanes (checked first). COLRv1 paint graphs (preferred over v0 records when both exist, per the spec's search
 	// order) take their bounding box from the ClipList when present, else a measuring traversal of the paint graph;
@@ -530,13 +576,20 @@ func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 			// to the strike's box.
 			mx.maskFormat = c.rec.Format
 			mx.bounds = c.outlineDeviceBounds(packedID, gid, mx.maskFormat)
+			hintAdvance()
 			return mx
 		}
 	}
 
 	// The outline control-box lane: map the extents quad through the single matrix, offset by the sub-pixel position,
 	// then the LCD outset (updateGlyphBoundsIfLCD).
+	hintAdvance()
 	mx.maskFormat = c.rec.Format
+	if bounds, hinted := c.hintedBounds(gid); hinted {
+		mx.bounds = c.offsetBoundsIfSubpixel(packedID, bounds, c.rec.isSubpixel())
+		mx.bounds = c.updateGlyphBoundsIfLCD(mx.maskFormat, mx.bounds)
+		return mx
+	}
 	ext, ok := t.faceGlyphExtents(opentype.GID(gid))
 	if ok && (ext.Width != 0 || ext.Height != 0) {
 		mx.bounds = c.offsetBoundsIfSubpixel(packedID, c.mapExtentsQuad(ext), c.rec.isSubpixel())
@@ -550,6 +603,9 @@ func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 // outline at all) zaps the glyph, which is the honest answer for a bitmap-only face whose strikes this scaler cannot
 // decode. Everything downstream of the box — the mapping, the sub-pixel offset, the LCD outset — is the extents lane's.
 func (c *ScalerContext) outlineDeviceBounds(packedID PackedGlyphID, gid uint16, format MaskFormat) geom.Rect {
+	if bounds, hinted := c.hintedBounds(gid); hinted {
+		return c.updateGlyphBoundsIfLCD(format, c.offsetBoundsIfSubpixel(packedID, bounds, c.rec.isSubpixel()))
+	}
 	ext, ok := outlineControlBox(c.typeface, gid)
 	if !ok {
 		return geom.Rect{}
@@ -767,9 +823,15 @@ func satUint16I(v int64) uint16 {
 // outsets. The fromLCD outset applies to LCD16 masks and to A8 masks generated through the LCD filter lane
 // (recFlagGenA8FromLCD).
 func generateMetricsFromPath(g *Glyph, devPath *path.Path, verticalLCD, a8FromLCD, hairline bool) {
-	bounds := devPath.Bounds()
+	fromLCD := g.Format == MaskLCD16 || (g.Format == MaskA8 && a8FromLCD)
+	saturateGlyphBounds(g, pathMaskBounds(devPath.Bounds(), fromLCD, verticalLCD, hairline))
+}
+
+// pathMaskBounds returns the bounds of the mask drawn from a path with the given bounds: a mask filtered through the
+// LCD lane (fromLCD) gains a pixel on each side in the sampling direction, where the filter spills coverage, and a
+// hairline one on every side.
+func pathMaskBounds(bounds geom.Rect, fromLCD, verticalLCD, hairline bool) geom.Rect {
 	if !bounds.IsEmpty() {
-		fromLCD := g.Format == MaskLCD16 || (g.Format == MaskA8 && a8FromLCD)
 		needExtraWidth := (fromLCD && !verticalLCD) || hairline
 		needExtraHeight := (fromLCD && verticalLCD) || hairline
 		if needExtraWidth {
@@ -783,7 +845,7 @@ func generateMetricsFromPath(g *Glyph, devPath *path.Path, verticalLCD, a8FromLC
 			bounds.Bottom++
 		}
 	}
-	saturateGlyphBounds(g, bounds)
+	return bounds
 }
 
 // internalGetPath resolves the glyph's path: the device outline, sub-pixel offset, then path effect and stroke applied

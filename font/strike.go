@@ -162,6 +162,7 @@ func (s *Strike) DigestFor(actionType ActionType, packedID PackedGlyphID) (*Glyp
 		e.actions[actionType] = action
 	}
 	g, action := e.glyph, e.actions[actionType]
+	s.scaler.releaseHintedOutline()
 	s.mu.Unlock()
 	s.updateMemoryUsage(increase)
 	return g, action
@@ -205,6 +206,7 @@ func (s *Strike) PrepareImage(packedID PackedGlyphID) *Glyph {
 	e := s.entryFor(packedID, &increase)
 	s.prepareForImage(e.glyph, &increase)
 	g := e.glyph
+	s.scaler.releaseHintedOutline()
 	s.mu.Unlock()
 	s.updateMemoryUsage(increase)
 	return g
@@ -218,6 +220,7 @@ func (s *Strike) Metrics(glyphIDs []uint16, results []*Glyph) []*Glyph {
 	for _, gid := range glyphIDs {
 		results = append(results, s.entryFor(PackGlyphID(gid), &increase).glyph)
 	}
+	s.scaler.releaseHintedOutline()
 	s.mu.Unlock()
 	s.updateMemoryUsage(increase)
 	return results
@@ -233,6 +236,7 @@ func (s *Strike) PreparePaths(glyphIDs []uint16, results []*Glyph) []*Glyph {
 		s.prepareForPath(e.glyph, &increase)
 		results = append(results, e.glyph)
 	}
+	s.scaler.releaseHintedOutline()
 	s.mu.Unlock()
 	s.updateMemoryUsage(increase)
 	return results

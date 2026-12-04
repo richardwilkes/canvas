@@ -402,6 +402,54 @@ func TestDrawPointsNonFiniteWithTransparentBlackFilter(t *testing.T) {
 	}
 }
 
+// TestImageFilterLayerHoldsStyledDraw verifies that the automatic layer of a draw whose paint carries an image filter
+// is sized to what the paint draws, stroke, path effect and mask filter included, not to the bare geometry: under an
+// image filter that leaves pixels where they are, the draw comes out as it does without one.
+func TestImageFilterLayerHoldsStyledDraw(t *testing.T) {
+	r := geom.RectLTRB(30.5, 30.5, 70.5, 70.5)
+	for _, tc := range []struct {
+		style func(p *Paint)
+		name  string
+	}{
+		{name: "stroke", style: func(p *Paint) { p.Style = StyleStroke; p.StrokeWidth = 10 }},
+		{name: "blur", style: func(p *Paint) { p.MaskFilter = maskfilter.NewBlur(maskfilter.BlurNormal, 3, true) }},
+		{name: "path effect", style: func(p *Paint) {
+			p.Style = StyleStroke
+			p.StrokeWidth = 6
+			p.PathEffect = patheffect.MakeDash([]float32{8, 4}, 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draw := func(filter filtercore.Filter) *raster.Pixmap {
+				c, pix := newWhiteCanvasWH(100, 100)
+				paint := NewPaint()
+				paint.Color = colorcore.Color(0xFF000000)
+				tc.style(paint)
+				paint.ImageFilter = filter
+				c.DrawRect(r, paint)
+				return pix
+			}
+			pixmapsEqual(t, draw(imagefilter.Offset(0, 0, nil, nil)), draw(nil), "under an identity image filter")
+		})
+	}
+}
+
+// TestImageFilterLayerHoldsInverseFill checks that an inverse-filled path under an image filter draws everywhere
+// outside the path, as Skia gives its layer no bounds, rather than only inside the path's box.
+func TestImageFilterLayerHoldsInverseFill(t *testing.T) {
+	draw := func(filter filtercore.Filter) *raster.Pixmap {
+		c, pix := newWhiteCanvasWH(100, 100)
+		p := path.New().AddCircle(50, 50, 20, geom.DirectionCW)
+		p.SetFillType(path.FillInverseWinding)
+		paint := NewPaint()
+		paint.Color = colorcore.Color(0xFF000000)
+		paint.ImageFilter = filter
+		c.DrawPath(p, paint)
+		return pix
+	}
+	pixmapsEqual(t, draw(imagefilter.Offset(0, 0, nil, nil)), draw(nil), "under an identity image filter")
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // layers
 

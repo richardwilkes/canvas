@@ -50,7 +50,7 @@ type runRecord struct {
 	positioning Positioning
 }
 
-// Blob is an immutable set of glyph runs with conservative bounds.
+// Blob is an immutable set of glyph runs with conservative bounds (see Bounds for where drawing can leave them).
 type Blob struct {
 	runs     []runRecord
 	bounds   geom.Rect
@@ -60,7 +60,20 @@ type Blob struct {
 // nextBlobUniqueID backs UniqueID (0 is reserved as an invalid/unassigned ID).
 var nextBlobUniqueID atomic.Uint32
 
-// Bounds returns the blob's conservative bounds.
+// Bounds returns the blob's conservative bounds, measured without a device, as Skia's SkTextBlob bounds are. Three
+// things drawing decides can put ink outside them, as they can outside Skia's, and the canvas culls and sizes image
+// filter layers by these bounds just as Skia does:
+//
+//   - Under a uniform scale a hinted font is hinted for the device size, which can push a glyph past the font's box
+//     scaled to that size (consola's shade glyphs, U+2591-2593, at 1.5x and 0.75x: 12 device pixels at 20.5px and 1.5x).
+//   - Unhinted subpixel text drawn on an LCD surface can put the LCD filter's one-pixel fringe outside them.
+//   - A glyph's origin is rounded to a whole pixel on an axis drawn without subpixel positioning, the baseline always
+//     where it is snapped, while positioned runs are bounded by the font's box at the unrounded origins, so a glyph
+//     that reaches that box can put its outermost row or column of ink outside them (lucon's descenders at 11px, drawn
+//     at a baseline fraction of .6).
+//
+// A caller using them as a dirty rect should outset them accordingly: by a pixel for positioned runs and LCD text, and
+// for scaled hinted text by as far as hinting can move its glyphs.
 func (b *Blob) Bounds() geom.Rect { return b.bounds }
 
 // UniqueID returns a non-zero value unique among all text blobs.
@@ -180,31 +193,58 @@ func (b *Builder) Make() *Blob {
 	return blob
 }
 
-// tightRunBounds computes the exact bounds of run by measuring each glyph's outline.
+// tightRunBounds computes the bounds of run by measuring each glyph: the control boxes of their outlines, rounded out,
+// joined for a hinted font by what drawing can put elsewhere (hintedRunSlack).
+//
+// Measuring knows no device, so unhinted subpixel text drawn on an LCD surface can put the LCD filter's one-pixel
+// fringe outside these bounds, as Skia's SkTextBlob bounds, measured through SkFont the same way, do. Nothing here
+// culls or clips by them that tightly (quick-reject keeps a pixel of slack, and layers refuse LCD); a caller using them
+// as a dirty rect for LCD text should outset them by a pixel.
 func tightRunBounds(run *runRecord) geom.Rect {
 	f := &run.font
-	if run.positioning == DefaultPositioning {
-		var bounds geom.Rect
-		f.MeasureText(glyphBytes(run.glyphs), font.TextEncodingGlyphID, &bounds, nil)
-		return bounds.Offset(run.offset.X, run.offset.Y)
-	}
-
-	glyphBounds := make([]geom.Rect, len(run.glyphs))
-	f.GlyphBounds(run.glyphs, glyphBounds)
-
 	var bounds geom.Rect
-	scalars := scalarsPerGlyph(run.positioning)
-	for i, r := range glyphBounds {
-		var gx, gy float32
-		if run.positioning == FullPositioning {
-			gx = run.pos[i*scalars]
-			gy = run.pos[i*scalars+1]
-		} else {
-			gx = run.pos[i]
+	if run.positioning == DefaultPositioning {
+		f.MeasureText(glyphBytes(run.glyphs), font.TextEncodingGlyphID, &bounds, nil)
+	} else {
+		glyphBounds := make([]geom.Rect, len(run.glyphs))
+		f.GlyphBounds(run.glyphs, glyphBounds)
+		scalars := scalarsPerGlyph(run.positioning)
+		for i, r := range glyphBounds {
+			var gx, gy float32
+			if run.positioning == FullPositioning {
+				gx = run.pos[i*scalars]
+				gy = run.pos[i*scalars+1]
+			} else {
+				gx = run.pos[i]
+			}
+			bounds.Join(r.Offset(gx, gy))
 		}
-		bounds.Join(r.Offset(gx, gy))
 	}
+	// The measured bounds are those of the glyphs as hinted for the edging, which drawing does not always do.
+	bounds.Join(hintedRunInk(run))
 	return bounds.Offset(run.offset.X, run.offset.Y)
+}
+
+// hintedRunInk returns hintedRunSlack for run, relative to the run's offset.
+func hintedRunInk(run *runRecord) geom.Rect {
+	if !font.HintsOutlines(&run.font) {
+		return geom.Rect{}
+	}
+	positions := make([]geom.Point, len(run.glyphs))
+	scalars := scalarsPerGlyph(run.positioning)
+	switch run.positioning {
+	case DefaultPositioning:
+		run.font.GetPos(run.glyphs, positions, geom.Point{})
+	case FullPositioning:
+		for i := range positions {
+			positions[i] = geom.Pt(run.pos[i*scalars], run.pos[i*scalars+1])
+		}
+	default:
+		for i := range positions {
+			positions[i] = geom.Pt(run.pos[i], 0)
+		}
+	}
+	return hintedRunSlack(&run.font, nil, run.glyphs, positions)
 }
 
 // conservativeRunBounds computes a fast (possibly loose) bound for run using the font's overall glyph bounds rather
@@ -238,7 +278,8 @@ func conservativeRunBounds(run *runRecord) geom.Rect {
 	bounds.Top += fontBounds.Top
 	bounds.Right += fontBounds.Right
 	bounds.Bottom += fontBounds.Bottom
-
+	// Hinting can move ink past the font's bounds.
+	bounds.Join(hintedRunInk(run))
 	return bounds.Offset(run.offset.X, run.offset.Y)
 }
 

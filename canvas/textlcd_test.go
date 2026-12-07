@@ -150,6 +150,34 @@ func TestLCDTextEndToEnd(t *testing.T) {
 	}
 }
 
+// TestLCDTextGammaPerDevice draws the same LCD text on devices whose props give different corrections, in one process
+// and in either order: each device's text follows its own, the default is what props without one get, and grayscale
+// text is untouched by any.
+func TestLCDTextGammaPerDevice(t *testing.T) {
+	rgbh := font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH}
+	linear := font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH, TextGamma: font.NewTextGamma(1, 0, 1)}
+	explicitDefault := font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH, TextGamma: font.NewTextGamma(0, 0.5, 1)}
+
+	first := renderLCDText(t, rgbh, font.EdgingSubpixelAntiAlias, nil)
+	uncorrected := renderLCDText(t, linear, font.EdgingSubpixelAntiAlias, nil)
+	again := renderLCDText(t, rgbh, font.EdgingSubpixelAntiAlias, nil)
+	if pixEqual(first, uncorrected) {
+		t.Error("a device with gamma 1 and no contrast drew the same pixels as the default correction")
+	}
+	if !pixEqual(first, again) {
+		t.Error("drawing with another correction changed what the default draws afterwards")
+	}
+	if !pixEqual(first, renderLCDText(t, explicitDefault, font.EdgingSubpixelAntiAlias, nil)) {
+		t.Error("the default correction given explicitly differs from none")
+	}
+
+	unknown := font.DeviceProps{TextGamma: linear.TextGamma}
+	if !pixEqual(renderLCDText(t, font.DeviceProps{}, font.EdgingSubpixelAntiAlias, nil),
+		renderLCDText(t, unknown, font.EdgingSubpixelAntiAlias, nil)) {
+		t.Error("a correction changed grayscale text")
+	}
+}
+
 func TestLCDTextDegrades(t *testing.T) {
 	rgbh := font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH}
 

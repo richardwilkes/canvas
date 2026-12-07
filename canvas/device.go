@@ -131,8 +131,9 @@ type BitmapDevice struct {
 	localToDevice  geom.Matrix
 	deviceToGlobal geom.Matrix
 	globalToDevice geom.Matrix
-	// props carries the surface properties the text scaler consumes (pixel geometry for LCD16). The zero value is
-	// unknown geometry — layers and filter devices keep it; only the surface package installs a real geometry.
+	// props carries the surface properties the text scaler consumes (pixel geometry for LCD16, and the correction LCD
+	// masks are built with). The zero value is unknown geometry — layers and filter devices keep it; only the surface
+	// package installs a real geometry.
 	props font.DeviceProps
 }
 

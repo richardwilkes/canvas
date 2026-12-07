@@ -451,7 +451,7 @@ func TestHintedInkWithoutLCDSize(t *testing.T) {
 	tf.hinting.sizes.put(hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetLCD}, nil, maxHintInstances)
 	tf.hinting.mu.Unlock()
 	gid := tf.UnicharToGlyph('H')
-	want := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect().Offset(3, 4)
+	want := classicSize(tf, size, tthint.TargetNormal).measuredBox(gid).rect().Offset(3, 4)
 	if ink := HintedInkBounds(f, []uint16{gid}, []geom.Point{{X: 3, Y: 4}}); ink != want || ink.IsEmpty() {
 		t.Errorf("ink %v, want the glyph's box hinted for grayscale, %v", ink, want)
 	}
@@ -544,6 +544,11 @@ func targetTestFont(tf *Typeface, size float32) *Font {
 	return f
 }
 
+// classicSize returns tf prepared for hinting at size for target in HintingStyleClassic, a new Font's style.
+func classicSize(tf *Typeface, size float32, target tthint.Target) *hintedSize {
+	return tf.hintedSize(size, target, tthint.ClearTypeClassic)
+}
+
 // preparedFor reports whether the typeface's cache holds a size prepared for target.
 func preparedFor(tf *Typeface, size float32, target tthint.Target) bool {
 	key := hintKey{ppemBits: math.Float32bits(size), target: target}
@@ -571,8 +576,8 @@ func TestHintedInkForOtherTargets(t *testing.T) {
 		tf := targetTestTypeface(t, []byte{0xB8, 0x01, 0x00, 0x88, 0x58, 0xB9, 0, 0, 0x05, 0xDC, 0x70, 0x59})
 		f := targetTestFont(tf, size)
 		gid := tf.UnicharToGlyph('A')
-		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect().Offset(3, 4)
-		vertical := tf.hintedSize(size, tthint.TargetVerticalLCD).measuredBox(gid).rect().Offset(3, 4)
+		lcd := classicSize(tf, size, tthint.TargetLCD).measuredBox(gid).rect().Offset(3, 4)
+		vertical := classicSize(tf, size, tthint.TargetVerticalLCD).measuredBox(gid).rect().Offset(3, 4)
 		if vertical.Top >= lcd.Top {
 			t.Fatalf("hinted for vertical LCD %v, for LCD %v: nothing is tested", vertical, lcd)
 		}
@@ -586,7 +591,7 @@ func TestHintedInkForOtherTargets(t *testing.T) {
 		tf := targetTestTypeface(t, []byte{0xB8, 0x10, 0x00, 0x88, 0x58, 0xB0, 7, 0x2B, 0x59, 0xB1, 0, 100, 0x70})
 		f := targetTestFont(tf, size)
 		gid := tf.UnicharToGlyph('A')
-		if tf.hintedSize(size, tthint.TargetNormal) != nil || tf.hintedSize(size, tthint.TargetLCD) == nil {
+		if classicSize(tf, size, tthint.TargetNormal) != nil || classicSize(tf, size, tthint.TargetLCD) == nil {
 			t.Fatal("the font does not fail for grayscale alone")
 		}
 		st, _ := makeCanonicalized(f, nil)
@@ -607,7 +612,7 @@ func TestHintedInkForOtherTargets(t *testing.T) {
 		if !preparedFor(tf, size, tthint.TargetNormal) || preparedFor(tf, size, tthint.TargetVerticalLCD) {
 			t.Error("a glyph that asks about grayscale did not prepare grayscale alone")
 		}
-		if gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(b).rect().Offset(3, 4); !containsRect(ink, gray) {
+		if gray := classicSize(tf, size, tthint.TargetNormal).measuredBox(b).rect().Offset(3, 4); !containsRect(ink, gray) {
 			t.Errorf("ink %v, want it to hold %v for grayscale", ink, gray)
 		}
 		tf.hinting.mu.Lock()
@@ -630,8 +635,8 @@ func TestGlyphBoundsHoldGrayscale(t *testing.T) {
 		tf := targetTestTypeface(t, nil)
 		f := targetTestFont(tf, size)
 		gid := tf.UnicharToGlyph('B')
-		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect()
-		gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect()
+		lcd := classicSize(tf, size, tthint.TargetLCD).measuredBox(gid).rect()
+		gray := classicSize(tf, size, tthint.TargetNormal).measuredBox(gid).rect()
 		if containsRect(lcd, gray) {
 			t.Fatalf("hinted for grayscale %v, for LCD %v: nothing is tested", gray, lcd)
 		}
@@ -676,8 +681,8 @@ func TestGlyphBoundsHoldGrayscale(t *testing.T) {
 		}
 		f := targetTestFont(tf, size)
 		gid := tf.UnicharToGlyph('A')
-		lcd := tf.hintedSize(size, tthint.TargetLCD).measuredBox(gid).rect()
-		gray := tf.hintedSize(size, tthint.TargetNormal).measuredBox(gid).rect()
+		lcd := classicSize(tf, size, tthint.TargetLCD).measuredBox(gid).rect()
+		gray := classicSize(tf, size, tthint.TargetNormal).measuredBox(gid).rect()
 		if containsRect(lcd, gray) {
 			t.Fatalf("hinted for grayscale %v, for LCD %v: nothing is tested", gray, lcd)
 		}
@@ -741,29 +746,45 @@ func TestScalerContextHoldsItsSizeWeakly(t *testing.T) {
 	}
 }
 
-// TestSetHintingStyle checks that the hinting style can be set until a size is prepared for hinting and not after,
-// and that it reaches the interpreter.
-func TestSetHintingStyle(t *testing.T) {
-	hintingStyleLock.Lock()
-	saved, savedUsed := hintingStyle, hintingStyleUsed
-	hintingStyleUsed = false
-	hintingStyleLock.Unlock()
-	t.Cleanup(func() {
-		hintingStyleLock.Lock()
-		hintingStyle, hintingStyleUsed = saved, savedUsed
-		hintingStyleLock.Unlock()
-	})
-	if SetHintingStyle(HintingStyleClearType + 1) {
-		t.Error("an unknown style was taken")
+// TestFontHintingStyle checks that a font's hinting style reaches the interpreter, for drawing and measuring alike,
+// and enters the strike key only where the font is hinted. Roboto, its gasp table made to turn grid fitting off
+// through 12 ppem, is hinted at 10 pixels under HintingStyleClassic alone.
+func TestFontHintingStyle(t *testing.T) {
+	data := sfntWithTables(t, readTestFont(t, "Roboto-Regular.ttf"),
+		map[string][]byte{"gasp": {0, 1, 0, 2, 0, 12, 0, 2, 0xFF, 0xFF, 0, 15}})
+	tf, err := NewTypefaceFromData(data, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !SetHintingStyle(HintingStyleClearType) || CurrentHintingStyle() != HintingStyleClearType {
-		t.Fatal("the style was not taken before any text was hinted")
+	identity := geom.IdentityMatrix()
+	f := NewFont(tf, 10, 1, 0)
+	unhinted, _ := MakeRecAndEffects(f, nil, &identity, nil)
+	f.SetHintingStyle(HintingStyleClearType)
+	if rec, _ := MakeRecAndEffects(f, nil, &identity, nil); rec != unhinted {
+		t.Error("the style changed the strike key of text that is not hinted")
 	}
-	if got := clearTypeForHinting(); got != tthint.ClearTypeEnhanced {
-		t.Errorf("interpreter mode %v, want enhanced", got)
+	f.SetHinting(HintingFull)
+	var recs [2]ScalerRec
+	for i, c := range []struct {
+		style  HintingStyle
+		hinted bool
+	}{{HintingStyleClassic, true}, {HintingStyleClearType, false}} {
+		f.SetHintingStyle(c.style)
+		rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
+		recs[i] = rec
+		drawing := NewScalerContext(tf, rec, effects).hinter()
+		if drawing == nil {
+			t.Fatalf("style %d: not hinted", c.style)
+		}
+		if got := drawing.instance.IsHinted(); got != c.hinted {
+			t.Errorf("style %d: glyphs grid fit %v, want %v", c.style, got, c.hinted)
+		}
+		if st, _ := makeCanonicalized(f, nil); st.hintedSize() != drawing {
+			t.Errorf("style %d: measuring hints with another prepared size than drawing", c.style)
+		}
 	}
-	if SetHintingStyle(HintingStyleClassic) || CurrentHintingStyle() != HintingStyleClearType {
-		t.Error("the style changed after text was hinted")
+	if recs[0] == recs[1] {
+		t.Error("the two styles share a strike key")
 	}
 }
 

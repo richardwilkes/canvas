@@ -65,13 +65,14 @@ const (
 
 // Font holds a typeface plus size/scale/skew and rendering flags: everything needed to lay out and measure text.
 type Font struct {
-	typeface *Typeface
-	size     float32
-	scaleX   float32
-	skewX    float32
-	flags    uint8
-	edging   Edging
-	hinting  Hinting
+	typeface     *Typeface
+	size         float32
+	scaleX       float32
+	skewX        float32
+	flags        uint8
+	edging       Edging
+	hinting      Hinting
+	hintingStyle HintingStyle
 }
 
 // NewFont builds a Font from typeface, size, scaleX, and skewX: a nil typeface becomes the empty typeface, negative and
@@ -184,6 +185,18 @@ func (f *Font) SetHinting(h Hinting) { f.hinting = h }
 
 // Hinting returns the recorded hinting.
 func (f *Font) Hinting() Hinting { return f.hinting }
+
+// SetHintingStyle sets the ClearType behaviors HintingFull runs the font's instructions with. A value outside the
+// HintingStyle set becomes HintingStyleClassic, the constructor default.
+func (f *Font) SetHintingStyle(style HintingStyle) {
+	if style > HintingStyleClearType {
+		style = HintingStyleClassic
+	}
+	f.hintingStyle = style
+}
+
+// HintingStyle returns the recorded hinting style.
+func (f *Font) HintingStyle() HintingStyle { return f.hintingStyle }
 
 // SetEdging sets the anti-aliasing treatment. A value outside the Edging set becomes EdgingAntiAlias, the constructor
 // default: the lanes test the recorded value against different members of the set — the mask lane rasterizes hard edges

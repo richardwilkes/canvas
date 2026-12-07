@@ -42,11 +42,14 @@ const (
 	AlwaysDitherFlag uint32 = 1 << 2
 )
 
-// Props holds flags plus pixel geometry. A known geometry enables LCD subpixel text for fonts whose edging is
-// font.EdgingSubpixelAntiAlias; UseDeviceIndependentFontsFlag disables it.
+// Props holds flags, pixel geometry and the correction for LCD text. A known geometry enables LCD subpixel text for
+// fonts whose edging is font.EdgingSubpixelAntiAlias; UseDeviceIndependentFontsFlag disables it.
 type Props struct {
 	Flags         uint32
 	PixelGeometry PixelGeometry
+	// TextGamma is the correction LCD text is drawn with (font.NewTextGamma), upstream's text gamma and contrast. The
+	// zero value is the default.
+	TextGamma font.TextGamma
 }
 
 // DeviceProps converts to the font package's device props type (the enums share ordinals).
@@ -54,6 +57,7 @@ func (p Props) DeviceProps() font.DeviceProps {
 	return font.DeviceProps{
 		PixelGeometry:             font.PixelGeometry(p.PixelGeometry),
 		UseDeviceIndependentFonts: p.Flags&UseDeviceIndependentFontsFlag != 0,
+		TextGamma:                 p.TextGamma,
 	}
 }
 

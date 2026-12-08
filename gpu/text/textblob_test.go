@@ -82,11 +82,13 @@ func TestBlobKeyCaching(t *testing.T) {
 	}
 }
 
-// TestBlobKeyTextGamma verifies that LCD text keys on the surface's correction, with none meaning the default, and
-// that grayscale text does not, so it stays shared between surfaces that differ only in their correction.
-func TestBlobKeyTextGamma(t *testing.T) {
+// TestBlobKeySurfaceProps verifies that LCD text keys on the surface's correction, with none meaning the default, and
+// on the device-independent-fonts flag, and that grayscale text keys on neither, so it stays shared between surfaces
+// that differ only in them.
+func TestBlobKeySurfaceProps(t *testing.T) {
 	m := geom.IdentityMatrix()
 	gamma := font.NewTextGamma(1.4, 0, 1)
+	independentProps := &font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH, UseDeviceIndependentFonts: true}
 	key := func(list *textblob.GlyphRunList, props *font.DeviceProps) BlobKey {
 		_, k := MakeBlobKey(list, fillPaint(), &m, props, noSDFTControl())
 		return k
@@ -107,12 +109,20 @@ func TestBlobKeyTextGamma(t *testing.T) {
 	if none.equal(&other) {
 		t.Error("LCD text keyed the same under different corrections")
 	}
+	independent := key(lcd, independentProps)
+	if none.equal(&independent) {
+		t.Error("LCD text keyed the same with and without device-independent fonts")
+	}
 
 	gray := runListForText(t, loadTestFont(t, "Roboto-Regular.ttf", 16), "gray", geom.Pt(3, 4))
 	plain := key(gray, &font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH})
 	corrected := key(gray, &font.DeviceProps{PixelGeometry: font.PixelGeometryRGBH, TextGamma: gamma})
 	if !plain.equal(&corrected) {
 		t.Error("grayscale text keyed on the correction")
+	}
+	grayIndependent := key(gray, independentProps)
+	if !plain.equal(&grayIndependent) {
+		t.Error("grayscale text keyed on device-independent fonts")
 	}
 }
 

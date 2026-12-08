@@ -28,8 +28,8 @@ import (
 
 // BlobKey identifies a cached Blob for reuse. Fields with no reachable variation in this codebase are omitted: the
 // scaler context flags are always the sRGB-only configuration, and the non-LCD canonical color is a constant because A8
-// masks are gamma-free. LCD text keys on the pixel geometry and the surface's text gamma, and regenerates on any
-// luminance-color change (see CanReuse).
+// masks are gamma-free. LCD text keys on the pixel geometry, the surface's text gamma and the device-independent-fonts
+// flag, which turns its LCD masks off, and regenerates on any luminance-color change (see CanReuse).
 type BlobKey struct {
 	positionMatrix       geom.Matrix
 	uniqueID             uint32
@@ -44,6 +44,7 @@ type BlobKey struct {
 	hasSomeDirectSubRuns bool
 	hasBlur              bool
 	hasLCD               bool
+	independentFonts     bool
 }
 
 func anyRunsLCD(glyphRunList *textblob.GlyphRunList) bool {
@@ -74,6 +75,7 @@ func MakeBlobKey(glyphRunList *textblob.GlyphRunList, paint *canvas.Paint, drawM
 		if key.hasLCD && deviceProps != nil {
 			key.pixelGeometry = deviceProps.PixelGeometry
 			key.textGamma = deviceProps.TextGamma
+			key.independentFonts = deviceProps.UseDeviceIndependentFonts
 		}
 		key.uniqueID = glyphRunList.Blob.UniqueID()
 		key.style = paint.Style
@@ -120,7 +122,8 @@ func (k *BlobKey) equal(that *BlobKey) bool {
 	if k.uniqueID != that.uniqueID {
 		return false
 	}
-	if k.hasLCD != that.hasLCD || k.pixelGeometry != that.pixelGeometry || k.textGamma != that.textGamma {
+	if k.hasLCD != that.hasLCD || k.pixelGeometry != that.pixelGeometry || k.textGamma != that.textGamma ||
+		k.independentFonts != that.independentFonts {
 		return false
 	}
 	if k.style != that.style {

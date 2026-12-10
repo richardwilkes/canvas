@@ -475,6 +475,9 @@ func TestNewFontDefaults(t *testing.T) {
 	if got := f.Hinting(); got != HintingNormal {
 		t.Errorf("hinting defaults to %d, want HintingNormal", got)
 	}
+	if got := f.HintingStyle(); got != HintingStyleClassic {
+		t.Errorf("hinting style defaults to %d, want HintingStyleClassic", got)
+	}
 	if f.ForceAutoHinting() || f.Subpixel() || f.LinearMetrics() || f.EmbeddedBitmaps() || f.Embolden() {
 		t.Errorf("every other request should default off: flags = %#x", f.flags)
 	}

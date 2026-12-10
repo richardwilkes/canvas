@@ -38,8 +38,9 @@ import (
 // for a font that asks for whole sizes, as nearly all hinted fonts do: at 12.5 pixels its glyphs are fitted for 13, and
 // only the hinted advance is spaced for 13 too.
 
-// HintingStyle selects the ClearType behaviors HintingFull runs a font's instructions with, to match a platform's
-// native text.
+// HintingStyle selects the ClearType behaviors HintingFull runs a font's instructions with (Font.SetHintingStyle), to
+// match a platform's native text. Skia has no such setting: its rules come with the backend that made the typeface,
+// FreeType's or DirectWrite's. The one interpreter here takes them per prepared size, as it takes the target.
 type HintingStyle uint8
 
 // HintingStyle values.
@@ -52,46 +53,9 @@ const (
 	HintingStyleClearType
 )
 
-// The style is process-wide rather than a property of a Font or a surface. It changes outlines, and with them bounds
-// and advances, and the functions that measure (MeasureText, GlyphBounds, GlyphWidths, DrawTextPositions) are given no
-// DeviceProps or surface.Props to read it from: a per-surface setting would hint drawn text one way and measured text
-// another. Like the mask gamma (SetMaskGamma), it describes the platform being imitated, which a process sets once.
-var (
-	hintingStyleLock sync.Mutex
-	hintingStyle     HintingStyle
-	hintingStyleUsed bool
-)
-
-// SetHintingStyle sets the hinting style. It must be called before any text is hinted, and reports whether the style
-// was taken: it is refused once a size has been prepared for hinting, since glyphs hinted in another style may already
-// be cached, and for a value that is not a HintingStyle.
-func SetHintingStyle(style HintingStyle) bool {
-	if style > HintingStyleClearType {
-		return false
-	}
-	hintingStyleLock.Lock()
-	defer hintingStyleLock.Unlock()
-	if hintingStyleUsed {
-		return false
-	}
-	hintingStyle = style
-	return true
-}
-
-// CurrentHintingStyle returns the hinting style glyphs are or will be hinted with.
-func CurrentHintingStyle() HintingStyle {
-	hintingStyleLock.Lock()
-	defer hintingStyleLock.Unlock()
-	return hintingStyle
-}
-
-// clearTypeForHinting returns the interpreter's ClearType behaviors for the hinting style, which from then on can no
-// longer be changed.
-func clearTypeForHinting() tthint.ClearType {
-	hintingStyleLock.Lock()
-	defer hintingStyleLock.Unlock()
-	hintingStyleUsed = true
-	if hintingStyle == HintingStyleClearType {
+// clearType returns the interpreter's ClearType behaviors for the style.
+func (s HintingStyle) clearType() tthint.ClearType {
+	if s == HintingStyleClearType {
 		return tthint.ClearTypeEnhanced
 	}
 	return tthint.ClearTypeClassic
@@ -114,8 +78,9 @@ const maxHintInstances = 256
 const maxHintInstanceBytes = 8 << 20
 
 type hintKey struct {
-	ppemBits uint32
-	target   tthint.Target
+	ppemBits  uint32
+	target    tthint.Target
+	clearType tthint.ClearType
 }
 
 // maxHintedBoxes bounds a generation of the control boxes remembered for a typeface, over all its sizes and targets,
@@ -162,7 +127,7 @@ const perShardLimit = maxHintedBoxes / glyphShards
 
 // shard returns the share of the per-glyph caches key belongs to.
 func (t *typefaceHinting) shard(key glyphKey) *glyphShard {
-	h := (uint32(key.gid) | uint32(key.size.target)<<16) * 0x9E3779B1
+	h := (uint32(key.gid) | uint32(key.size.target)<<16 | uint32(key.size.clearType)<<24) * 0x9E3779B1
 	h ^= key.size.ppemBits * 0x85EBCA6B
 	h ^= h >> 15
 	h *= 0x2C1B3C6D
@@ -377,13 +342,14 @@ func (t *Typeface) hintFont() *tthint.Font {
 	return t.hinting.font
 }
 
-// hintedSize returns the typeface prepared for hinting at a size, or nil if it cannot be hinted there. Either answer is
-// cached, since preparing a size runs the font's setup programs and the LCD lane has a strike per text color.
+// hintedSize returns the typeface prepared for hinting at a size, for a target with the given ClearType behaviors, or
+// nil if it cannot be hinted there. Either answer is cached, since preparing a size runs the font's setup programs and
+// the LCD lane has a strike per text color.
 //
 // The programs run outside the lock, so that preparing a new size on one goroutine does not hold up lookups of the
 // sizes already prepared on the others. Two goroutines may then prepare the same new size; the first to finish is kept.
-func (t *Typeface) hintedSize(ppem float32, target tthint.Target) *hintedSize {
-	return t.preparedSize(hintKey{ppemBits: math.Float32bits(ppem), target: target})
+func (t *Typeface) hintedSize(ppem float32, target tthint.Target, clearType tthint.ClearType) *hintedSize {
+	return t.preparedSize(hintKey{ppemBits: math.Float32bits(ppem), target: target, clearType: clearType})
 }
 
 // preparedSize is hintedSize for a size's key.
@@ -398,7 +364,7 @@ func (t *Typeface) preparedSize(key hintKey) *hintedSize {
 	if ok {
 		return size
 	}
-	if in, err := f.NewInstance(math.Float32frombits(key.ppemBits), key.target, clearTypeForHinting()); err == nil {
+	if in, err := f.NewInstance(math.Float32frombits(key.ppemBits), key.target, key.clearType); err == nil {
 		size = &hintedSize{instance: in, owner: &t.hinting, key: key}
 	}
 	t.hinting.mu.Lock()
@@ -528,7 +494,11 @@ func hintedSizeFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hin
 			target = tthint.TargetVerticalLCD
 		}
 	}
-	return typeface.hintedSize(sy, target)
+	clearType := tthint.ClearTypeClassic
+	if rec.Flags&recFlagClearTypeHinted != 0 {
+		clearType = tthint.ClearTypeEnhanced
+	}
+	return typeface.hintedSize(sy, target, clearType)
 }
 
 var hintOutlinePool = sync.Pool{New: func() any { return new(tthint.Outline) }}

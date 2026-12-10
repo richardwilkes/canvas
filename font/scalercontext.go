@@ -24,11 +24,12 @@
 // omits upstream's "only BW/A8/LCD16 can be produced from paths, so force A8" normalization: the SDF format has to
 // survive the styled-path lane, the only lane that recomputes bounds from the path. A8 masks stay linear coverage: only
 // LCD16 recs carry a luminance color (LumBits) and get the pre-blend, since keying every rec on the canonical color
-// would fragment strikes with no pixel difference. The device gamma and contrast are process-wide (maskgamma.go), not
-// per rec. Embolden (fake bold) and the embedded-bitmap request are recorded on the Font but have no lane here (there
-// is no synthetic-bold generator, and bitmap strikes are decoded whenever the typeface carries them), so neither
-// reaches the rec: keying strikes on a request that changes no pixel would only fragment the cache. The hinting level
-// reaches it only as recFlagHinted.
+// would fragment strikes with no pixel difference. The correction the pre-blend is built with (TextGamma) comes from
+// the surface and enters LCD16 recs alone, for the same reason. Embolden (fake bold) and the embedded-bitmap request
+// are recorded on the Font but have no lane here (there is no synthetic-bold generator, and bitmap strikes are decoded
+// whenever the typeface carries them), so neither reaches the rec: keying strikes on a request that changes no pixel
+// would only fragment the cache. The hinting level reaches it only as recFlagHinted, and the hinting style only as
+// recFlagClearTypeHinted beside it.
 
 package font
 
@@ -51,15 +52,16 @@ import (
 
 // Scaler rec flags (the reachable subset).
 const (
-	recFlagFrameAndFill  = 1 << 0 // stroke-and-fill style
-	recFlagSubpixel      = 1 << 1 // subpixel glyph positioning
-	recFlagLinearMetrics = 1 << 2 // linearly scaled metrics
-	recFlagBaselineSnap  = 1 << 3 // snap the baseline to pixels
-	recFlagLCDVertical   = 1 << 4 // vertical LCD stripes: else horizontal
-	recFlagLCDBGROrder   = 1 << 5 // BGR LCD subpixel order: else RGB
-	recFlagGenA8FromLCD  = 1 << 6 // filter the path-generated A8 as the LCD lane would
-	recFlagAliased       = 1 << 7 // rasterize hard-edged coverage: EdgingAlias
-	recFlagHinted        = 1 << 8 // grid-fit outlines with the typeface's instructions (see hinting.go)
+	recFlagFrameAndFill    = 1 << 0 // stroke-and-fill style
+	recFlagSubpixel        = 1 << 1 // subpixel glyph positioning
+	recFlagLinearMetrics   = 1 << 2 // linearly scaled metrics
+	recFlagBaselineSnap    = 1 << 3 // snap the baseline to pixels
+	recFlagLCDVertical     = 1 << 4 // vertical LCD stripes: else horizontal
+	recFlagLCDBGROrder     = 1 << 5 // BGR LCD subpixel order: else RGB
+	recFlagGenA8FromLCD    = 1 << 6 // filter the path-generated A8 as the LCD lane would
+	recFlagAliased         = 1 << 7 // rasterize hard-edged coverage: EdgingAlias
+	recFlagHinted          = 1 << 8 // grid-fit outlines with the typeface's instructions (see hinting.go)
+	recFlagClearTypeHinted = 1 << 9 // hinted in HintingStyleClearType: set beside recFlagHinted alone
 )
 
 // PixelGeometry describes the destination's subpixel layout, with the same ordinals as surface.PixelGeometry (the font
@@ -76,12 +78,13 @@ const (
 )
 
 // DeviceProps carries the surface properties MakeRecAndEffects consumes: the destination's pixel geometry (which gates
-// LCD16) and the device-independent-fonts flag (which disables LCD: upstream routes such text through SDFT, whose fonts
-// use plain AA edging, and that outcome is encoded directly here). A nil *DeviceProps means no device: unknown
-// geometry.
+// LCD16), the correction LCD text is drawn with, and the device-independent-fonts flag (which disables LCD: upstream
+// routes such text through SDFT, whose fonts use plain AA edging, and that outcome is encoded directly here). A nil
+// *DeviceProps means no device: unknown geometry.
 type DeviceProps struct {
 	PixelGeometry             PixelGeometry
 	UseDeviceIndependentFonts bool
+	TextGamma                 TextGamma
 }
 
 // Beyond this size LCD doesn't appreciably improve quality but always costs more RAM and draws slower, so it is capped.
@@ -104,6 +107,9 @@ type ScalerRec struct {
 	// glyph, to MaskARGB32). MakeRecAndEffects produces only A8 or LCD16; MakeSDFTMaskSpec assigns MaskSDF afterward.
 	// The zero value is MaskA8.
 	Format MaskFormat
+	// TextGamma is the correction the mask pre-blend is built with, upstream's device gamma and contrast. Like LumBits
+	// it is set only for LCD16 recs, so A8 strikes are shared whatever the surface's correction.
+	TextGamma TextGamma
 	// LumBits is the canonical luminance color keying the mask pre-blend. It is set only for LCD16 recs, so A8 strikes
 	// stay color-independent (see the file comment).
 	LumBits colorcore.Color
@@ -227,13 +233,15 @@ func MakeRecAndEffects(f *Font, paint *ScalerPaint, deviceMatrix *geom.Matrix, p
 		}
 	}
 
-	// Only LCD16 recs consume the pre-blend (see the file comment), so only they carry the canonical color in the key.
+	// Only LCD16 recs consume the pre-blend (see the file comment), so only they carry the canonical color and the
+	// correction in the key.
 	if rec.Format == MaskLCD16 {
 		lum := colorcore.RGB(0, 0, 0)
 		if paint != nil {
 			lum = paint.LumColor
 		}
 		rec.LumBits = MaskGammaCanonicalColor(lum)
+		rec.TextGamma = props.TextGamma
 	}
 
 	if f.Subpixel() {
@@ -247,10 +255,16 @@ func MakeRecAndEffects(f *Font, paint *ScalerPaint, deviceMatrix *geom.Matrix, p
 	}
 	// Only a hinting level that changes pixels enters the rec, and only where it changes them: the others, and a strike
 	// that would not be hinted anyway (see hintedSizeFor), must not be split from strikes that hold the same masks.
+	// The style enters before the lookup, so that the size prepared is the one drawing hints with.
 	if f.hinting == HintingFull && f.typeface.hintFont() != nil {
+		if f.hintingStyle == HintingStyleClearType {
+			rec.Flags |= recFlagClearTypeHinted
+		}
 		single := rec.singleMatrix()
 		if hintedSizeFor(f.typeface, &rec, &single) != nil {
 			rec.Flags |= recFlagHinted
+		} else {
+			rec.Flags &^= recFlagClearTypeHinted
 		}
 	}
 
@@ -382,7 +396,7 @@ func (r *ScalerRec) isSubpixel() bool { return r.Flags&recFlagSubpixel != 0 }
 // ScalerContext generates glyph metrics, paths, and images for one rec against the sfnt outline host.
 type ScalerContext struct {
 	// preBlend is the mask-gamma pre-blend: non-applicable with a mask filter (the pre-blend is not applied to filtered
-	// text) or for non-LCD recs (LumBits is only set for LCD16).
+	// text) or for non-LCD recs (LumBits and TextGamma are only set for LCD16).
 	preBlend   maskPreBlend
 	pathEffect stroke.PathEffect
 	maskFilter maskfilter.MaskFilter
@@ -405,7 +419,7 @@ func NewScalerContext(typeface *Typeface, rec ScalerRec, effects ScalerEffects) 
 	scale, ok := rec.computeScale()
 	var preBlend maskPreBlend
 	if effects.MaskFilter == nil && rec.Format == MaskLCD16 {
-		preBlend = getMaskPreBlend(rec.LumBits)
+		preBlend = getMaskPreBlend(rec.TextGamma, rec.LumBits)
 	}
 	single := rec.singleMatrix()
 	var hinter *hintedSize

@@ -64,7 +64,8 @@ type strike struct {
 	miterLimit    float32
 	cap           stroke.Cap
 	join          stroke.Join
-	hintTarget    tthint.Target // the rendering the font's edging asks hinting for, when hinted
+	hintTarget    tthint.Target    // the rendering the font's edging asks hinting for, when hinted
+	clearType     tthint.ClearType // the behaviors of the font's hinting style, when hinted
 	hinterKnown   bool
 	strokeAndFill bool
 	lcdFiltered   bool // styled glyphs are drawn through the LCD filter, which spills a pixel past the path
@@ -114,6 +115,7 @@ func (st *strike) setHinting(f *Font) {
 	}
 	st.hinted = true
 	st.linearMetrics = f.flags&flagLinearMetrics != 0
+	st.clearType = f.hintingStyle.clearType()
 	st.hintTarget = tthint.TargetNormal
 	if f.edging == EdgingSubpixelAntiAlias && !tooBigForLCD(&ScalerRec{TextSize: st.size}, false) {
 		st.hintTarget = tthint.TargetLCD
@@ -327,7 +329,7 @@ type otherSizes struct {
 // get returns the size prepared for otherTargets[j], or nil if the font cannot be hinted for it at the strike's size.
 func (o *otherSizes) get(st *strike, j int) *hintedSize {
 	if !o.known[j] {
-		o.sizes[j], o.known[j] = st.t.hintedSize(st.size, otherTargets[j].target), true
+		o.sizes[j], o.known[j] = st.t.hintedSize(st.size, otherTargets[j].target, st.clearType), true
 	}
 	return o.sizes[j]
 }
@@ -460,7 +462,7 @@ func (st *strike) hintedBounds(gid uint16) (bounds geom.Rect, ok bool, grayscale
 func (st *strike) hintedSize() *hintedSize {
 	if !st.hinterKnown {
 		if st.hintable() {
-			st.hinter = st.t.hintedSize(st.size, st.hintTarget)
+			st.hinter = st.t.hintedSize(st.size, st.hintTarget, st.clearType)
 		}
 		st.hinterKnown = true
 	}
@@ -514,7 +516,7 @@ func (st *strike) grayscalePath(size *hintedSize, lcd *tthint.Outline, gid uint1
 	if size != nil && (size.instance.Queries()|size.measuredBox(gid).queries)&tthint.QueriedGrayscaleClearType == 0 {
 		return nil
 	}
-	grayscale := st.t.hintedSize(st.size, tthint.TargetNormal)
+	grayscale := st.t.hintedSize(st.size, tthint.TargetNormal, st.clearType)
 	if grayscale == nil {
 		if lcd == nil {
 			return nil // unhinted for both

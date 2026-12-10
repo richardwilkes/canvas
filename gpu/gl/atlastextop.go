@@ -18,6 +18,7 @@ package gl
 import (
 	"github.com/richardwilkes/canvas/canvas"
 	"github.com/richardwilkes/canvas/colorcore"
+	"github.com/richardwilkes/canvas/font"
 	"github.com/richardwilkes/canvas/geom"
 	"github.com/richardwilkes/canvas/gpu"
 	"github.com/richardwilkes/canvas/gpu/text"
@@ -129,6 +130,8 @@ type AtlasTextOp struct {
 	useGammaCorrectDistanceTable bool
 	usesLocalCoords              bool // Filled in post processor analysis.
 	maskType                     atlasTextMaskType
+	// textGamma is the surface's correction for LCD text (distance-field ops only).
+	textGamma font.TextGamma
 }
 
 var atlasTextOpClassID = GenOpClassID()
@@ -321,6 +324,7 @@ func MakeAtlasTextOp(sdc *SurfaceDrawContext, subRun text.AtlasSubRun, clip Clip
 			needsGlyphTransform: true,
 			hasPerspective:      geometry.drawMatrix.HasPerspective(),
 			luminanceColor:      paint.LuminanceColor(),
+			textGamma:           sdc.SurfaceProps().TextGamma,
 		}
 	} else {
 		op = &AtlasTextOp{
@@ -407,7 +411,7 @@ func (o *AtlasTextOp) OnCombineIfPossible(t Op) CombineResult {
 		}
 	}
 	if o.maskType.usesDistanceFields() {
-		if o.luminanceColor != that.luminanceColor {
+		if o.luminanceColor != that.luminanceColor || o.textGamma != that.textGamma {
 			return CombineResultCannotCombine
 		}
 	} else if o.maskType == maskTypeColorBitmap &&
@@ -645,13 +649,14 @@ func (o *AtlasTextOp) createDrawForGeneratedGlyphs(state *OpFlushState, flushInf
 }
 
 // setupDfProcessor builds the distance-field GP for this op's mask type. The grayscale/aliased lanes take the
-// flags-only constructor form; only the LCD lane consults the distance-field adjustment table, and always its
-// non-gamma-correct table (sRGB destinations are never linearly blended — see calculateSDFParameters).
+// flags-only constructor form; only the LCD lane consults the distance-field adjustment table, the one for the
+// surface's text gamma, and always its non-gamma-correct form (sRGB destinations are never linearly blended — see
+// calculateSDFParameters).
 func (o *AtlasTextOp) setupDfProcessor(caps *gpu.ShaderCaps, localMatrix *geom.Matrix, views []SurfaceProxyView, numActiveViews int) atlasTextGeoProcessor {
 	linear := gpu.MakeSamplerState(gpu.WrapModeClamp, gpu.WrapModeClamp, gpu.FilterModeLinear,
 		gpu.MipmapModeNone)
 	if o.maskType.isLCD() {
-		dfAdjustTable := text.GetDistanceFieldAdjustTable()
+		dfAdjustTable := text.GetDistanceFieldAdjustTable(o.textGamma)
 		widthAdjust := DistanceAdjust{
 			R: dfAdjustTable.GetAdjustment(int(o.luminanceColor.R())),
 			G: dfAdjustTable.GetAdjustment(int(o.luminanceColor.G())),

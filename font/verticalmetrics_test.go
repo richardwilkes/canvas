@@ -99,8 +99,8 @@ func TestVerticalMetricsRecipe(t *testing.T) {
 		{name: "no hhea and no OS/2 at all"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tf := &Typeface{hhea: c.hhea, os2: c.os2, usWinAscent: c.winAscent, usWinDescent: c.winDescent}
-			ascent, descent, lineGap := tf.verticalMetrics()
+			face := &faceData{hhea: c.hhea, os2: c.os2, usWinAscent: c.winAscent, usWinDescent: c.winDescent}
+			ascent, descent, lineGap := face.verticalMetrics()
 			if ascent != c.ascent || descent != c.descent || lineGap != c.lineGap {
 				t.Errorf("verticalMetrics = %d/%d/%d, want %d/%d/%d", ascent, descent, lineGap,
 					c.ascent, c.descent, c.lineGap)
@@ -168,7 +168,7 @@ func TestVerticalMetricsConsumersAgree(t *testing.T) {
 				t.Errorf("AdvancedMetrics ascent/descent = %d/%d, want %d/%d", m.Ascent, m.Descent, c.ascent,
 					c.descent)
 			}
-			if tf.hhea == nil {
+			if tf.load().hhea == nil {
 				// The strike's metrics decline to run at all with no hhea (they have no head bbox to report either), so
 				// only the PDF side is checked for that case.
 				return

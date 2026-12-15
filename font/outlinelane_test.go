@@ -78,7 +78,7 @@ func TestSVGGlyphRendersFromItsFallbackOutline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, isOutline := withSVG.face.GlyphData(opentype.GID(gid)).(tsfont.GlyphOutline); isOutline {
+	if _, isOutline := withSVG.load().face.GlyphData(opentype.GID(gid)).(tsfont.GlyphOutline); isOutline {
 		t.Fatal("the added SVG table did not take precedence in GlyphData; the test no longer covers the hazard")
 	}
 

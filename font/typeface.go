@@ -40,16 +40,63 @@ import (
 
 // Typeface is an immutable font face. The zero value is not useful; use NewTypefaceFromData or EmptyTypeface. A nil
 // *Typeface passed to NewFont is replaced by the empty typeface, which has no glyphs.
+//
+// A typeface is light until its glyphs are wanted. What identifies it (family name, style, fixed pitch) is read from a
+// few small tables when it is made, and the font itself is parsed the first time something needs more than that, and
+// kept from then on. That is how Skia's FreeType typeface works (SkTypeface_FreeType::getFaceRec), and it matters more
+// here: go-text parses every table a font has, the layout ones included, which for a whole system's fonts comes to
+// gigabytes. So a font picker can make a typeface for every installed face and ask each whether it is monospaced.
+//
+// The font is loaded once. If that fails, the typeface has no glyphs, as the empty one has none (LoadError).
 type Typeface struct {
+	// load returns the parsed font, parsing it on the first call. It is safe for concurrent use, and never returns nil:
+	// a font that cannot be loaded answers as one with no glyphs, as the empty typeface does.
+	load     func() *faceData
+	loadErr  atomic.Pointer[error] // why load failed; nil if it has not
+	info     FaceInfo
+	uniqueID uint32
+}
+
+// newTypeface returns a typeface described by info whose font, face index within what read returns, is read and parsed
+// when it is first needed. An error from either leaves the typeface without glyphs (LoadError).
+func newTypeface(info FaceInfo, read func() ([]byte, error), index int) *Typeface {
+	t := &Typeface{info: info, uniqueID: nextTypefaceID()}
+	t.load = sync.OnceValue(func() *faceData {
+		data, err := read()
+		var face *faceData
+		if err == nil {
+			face, err = parseFace(data, index)
+		}
+		if err != nil {
+			t.loadErr.Store(&err)
+			return &faceData{}
+		}
+		return face
+	})
+	return t
+}
+
+// LoadError returns why the typeface has no glyphs, when that is because its font could not be loaded once they were
+// needed: its file could not be read by then, or the font is damaged in a way that did not show when the typeface was
+// made. It is nil for a font that has loaded, and for one that nothing has needed yet, which it does not load.
+func (t *Typeface) LoadError() error {
+	if err := t.loadErr.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// faceData is the parsed font behind a Typeface (Typeface.load), the counterpart of Skia's SkTypeface_FreeType::FaceRec.
+// The zero value is a font with no glyphs.
+type faceData struct {
 	os2             *tables.Os2
-	face            *tsfont.Face // nil only for the empty typeface
+	face            *tsfont.Face // nil only for a font with no glyphs: the empty typeface, or one that failed to load
 	bitmapFace      *tsfont.Face // the bitmap-strike lane's own Face; created on first use, guarded by faceMu
 	post            *tables.Post
 	hhea            *tables.Hhea
 	colr0BadGlyphs  map[tables.GlyphID]struct{} // base glyphs whose COLRv0 layer range is out of bounds (nil normally)
-	familyName      string
-	postScriptName  string // name ID 6 (FT_Get_Postscript_Name)
-	data            []byte // the raw font-file bytes (what FontData returns)
+	postScriptName  string                      // name ID 6 (FT_Get_Postscript_Name)
+	data            []byte                      // the raw font-file bytes (what FontData returns)
 	palette         []colorcore.Color
 	hinting         typefaceHinting
 	head            tables.Head
@@ -59,8 +106,6 @@ type Typeface struct {
 	boundsVal       geom.Rect
 	boundsOnce      sync.Once
 	faceMu          sync.Mutex
-	uniqueID        uint32
-	style           Style
 	sCapHgt         int16  // OS/2 v2+ sCapHeight, 0 if absent
 	sxHght          int16  // OS/2 v2+ sxHeight, 0 if absent
 	fsType          uint16 // OS/2 fsType (embedding permissions)
@@ -71,7 +116,6 @@ type Typeface struct {
 	pcltSerifStyle  uint8  // PCLT serifStyle, only meaningful when hasPCLT
 	hasCOLR         bool
 	hasBitmaps      bool
-	fixedPitch      bool
 	hasGlyf         bool // a 'glyf' table is present (TrueType outlines)
 	hasCFF          bool // a 'CFF ' table is present (PostScript/CFF outlines)
 	hasFvar         bool // an 'fvar' table with at least one axis is present (a variable font)
@@ -95,7 +139,7 @@ const (
 // that one answer holds everywhere: the style derivation (computeStyle), the vertical metrics, the strike's
 // x-height/cap-height/average-width/strikeout defaults, and the PDF cap height all agree about whether the face has an
 // OS/2 table at all.
-func (t *Typeface) usableOS2() *tables.Os2 {
+func (t *faceData) usableOS2() *tables.Os2 {
 	if t.os2 == nil || t.os2.Version == os2NoTableVersion {
 		return nil
 	}
@@ -113,7 +157,7 @@ func (t *Typeface) usableOS2() *tables.Os2 {
 //   - except that hhea reporting zero for both ascender and descender — a legal, real-world table state, and also what
 //     a face with no hhea at all reports here — falls back to the OS/2 typographic values, then to
 //     usWinAscent/-usWinDescent. Without it a font in that state lays every line out on the same baseline.
-func (t *Typeface) verticalMetrics() (ascent, descent, lineGap int16) {
+func (t *faceData) verticalMetrics() (ascent, descent, lineGap int16) {
 	os2 := t.usableOS2()
 	if os2 != nil && os2.FsSelection&os2UseTypoMetricsBit != 0 {
 		return os2.STypoAscender, os2.STypoDescender, os2.STypoLineGap
@@ -130,8 +174,16 @@ func (t *Typeface) verticalMetrics() (ascent, descent, lineGap int16) {
 	return int16(t.usWinAscent), -int16(t.usWinDescent), 0
 }
 
+// emptyFace is the font of the empty typeface. It is shared so that what a faceData works out once, such as its bounds,
+// is worked out once for all its uses.
+var emptyFace = &faceData{}
+
 // emptyTypeface is the singleton empty typeface: no glyphs, empty family name, normal style, fixed pitch.
-var emptyTypeface = &Typeface{familyName: "", style: NormalStyle(), fixedPitch: true, uniqueID: nextTypefaceID()}
+var emptyTypeface = &Typeface{
+	load:     func() *faceData { return emptyFace },
+	info:     FaceInfo{Style: NormalStyle(), FixedPitch: true},
+	uniqueID: nextTypefaceID(),
+}
 
 // EmptyTypeface returns the singleton typeface with no glyphs.
 func EmptyTypeface() *Typeface { return emptyTypeface }
@@ -152,14 +204,14 @@ func nextTypefaceID() uint32 {
 func (t *Typeface) UniqueID() uint32 { return t.uniqueID }
 
 // faceHAdvance returns the design-space horizontal advance for gid under the face lock.
-func (t *Typeface) faceHAdvance(gid opentype.GID) float32 {
+func (t *faceData) faceHAdvance(gid opentype.GID) float32 {
 	t.faceMu.Lock()
 	defer t.faceMu.Unlock()
 	return t.face.HorizontalAdvance(gid)
 }
 
 // faceGlyphExtents returns the glyph extents (control box) for gid under the face lock.
-func (t *Typeface) faceGlyphExtents(gid opentype.GID) (tsfont.GlyphExtents, bool) {
+func (t *faceData) faceGlyphExtents(gid opentype.GID) (tsfont.GlyphExtents, bool) {
 	t.faceMu.Lock()
 	defer t.faceMu.Unlock()
 	return t.face.GlyphExtents(gid)
@@ -167,14 +219,14 @@ func (t *Typeface) faceGlyphExtents(gid opentype.GID) (tsfont.GlyphExtents, bool
 
 // faceGlyphOutline returns gid's raw 'glyf'/'CFF ' outline under the face lock, bypassing GlyphData's bitmap/SVG/COLR
 // preference. It is the only outline accessor: see glyphOutlinePath for why the preference order is never wanted here.
-func (t *Typeface) faceGlyphOutline(gid opentype.GID) (tsfont.GlyphOutline, bool) {
+func (t *faceData) faceGlyphOutline(gid opentype.GID) (tsfont.GlyphOutline, bool) {
 	t.faceMu.Lock()
 	defer t.faceMu.Unlock()
 	return t.face.GlyphDataOutline(gid)
 }
 
 // faceNominalGlyph maps ch through the face's cmap under the face lock (the Face-level lookup caches).
-func (t *Typeface) faceNominalGlyph(ch rune) (opentype.GID, bool) {
+func (t *faceData) faceNominalGlyph(ch rune) (opentype.GID, bool) {
 	t.faceMu.Lock()
 	defer t.faceMu.Unlock()
 	return t.face.NominalGlyph(ch)
@@ -182,7 +234,7 @@ func (t *Typeface) faceNominalGlyph(ch rune) (opentype.GID, bool) {
 
 // GlyphMaskNeedsCurrentColor reports whether the typeface has a COLR table: COLRv0 layers may paint with the current
 // paint color (palette index 0xFFFF), so the foreground color must enter the scaler rec.
-func (t *Typeface) GlyphMaskNeedsCurrentColor() bool { return t.hasCOLR }
+func (t *Typeface) GlyphMaskNeedsCurrentColor() bool { return t.load().hasCOLR }
 
 // faceColorPaint returns the COLR paint for gid: a COLRv0 layer list (tables.PaintColrLayersResolved) or the root of a
 // COLRv1 paint graph. typesetting's Search prefers a v1 BaseGlyphList record over a v0 baseGlyph record when both
@@ -194,7 +246,7 @@ func (t *Typeface) GlyphMaskNeedsCurrentColor() bool { return t.hasCOLR }
 // declaring NumLayers == 0 (an empty layer slice with ok=true, where FT_Get_Color_Glyph_Layer returns 0 on the first
 // call and Skia falls through to the base outline) and a v1 BaseGlyphList record whose paint Offset32 is null (which
 // parseBaseGlyphPaintRecord leaves nil while still accepting the record, and which FreeType rejects outright).
-func (t *Typeface) faceColorPaint(gid opentype.GID) (tables.PaintTable, bool) {
+func (t *faceData) faceColorPaint(gid opentype.GID) (tables.PaintTable, bool) {
 	// hasCOLR is set whenever the COLR table bytes are present, but typesetting leaves face.COLR nil when ParseCOLR
 	// fails on a malformed-but-present table; guard the deref so a crafted font returns "no color glyph" instead of
 	// nil-panicking (matching colrTable's nil-checking contract).
@@ -262,7 +314,7 @@ func colr0OutOfRangeGlyphs(raw []byte) map[tables.GlyphID]struct{} {
 
 // faceColorV0Layers returns the COLRv0 layer records for gid, or ok=false when the glyph has no v0 layers
 // (COLRv1-preferred glyphs answer false here and render through the v1 walker instead).
-func (t *Typeface) faceColorV0Layers(gid opentype.GID) ([]tables.Layer, bool) {
+func (t *faceData) faceColorV0Layers(gid opentype.GID) ([]tables.Layer, bool) {
 	paint, ok := t.faceColorPaint(gid)
 	if !ok {
 		return nil, false
@@ -276,7 +328,7 @@ func (t *Typeface) faceColorV0Layers(gid opentype.GID) ([]tables.Layer, bool) {
 
 // colrTable returns the parsed COLR table, or nil. The table is parsed eagerly at font load and immutable afterwards,
 // so reads (LayerList/ClipList lookups in the COLRv1 walker) are safe without faceMu.
-func (t *Typeface) colrTable() *tables.COLR1 {
+func (t *faceData) colrTable() *tables.COLR1 {
 	if !t.hasCOLR || t.face == nil {
 		return nil
 	}
@@ -287,6 +339,11 @@ func (t *Typeface) colrTable() *tables.COLR1 {
 // layer paints with the current text color). ok=false for out-of-range indices (a malformed font; the layer is
 // skipped).
 func (t *Typeface) PaletteColor(index uint16, foreground colorcore.Color) (colorcore.Color, bool) {
+	return t.load().paletteColor(index, foreground)
+}
+
+// paletteColor is PaletteColor.
+func (t *faceData) paletteColor(index uint16, foreground colorcore.Color) (colorcore.Color, bool) {
 	if index == 0xFFFF {
 		return foreground, true
 	}
@@ -307,7 +364,7 @@ func (t *Typeface) PaletteColor(index uint16, foreground colorcore.Color) (color
 // re-parsed) keeps the two ppem regimes apart: it rests at the strike's ppem, so a run of glyphs at one size clears the
 // cache once and hits it thereafter, and t.face never leaves ppem 0. The cost is one extra extents cache, allocated
 // only once a glyph is drawn from a bitmap strike.
-func (t *Typeface) bitmapLaneFace(ppem uint16) *tsfont.Face {
+func (t *faceData) bitmapLaneFace(ppem uint16) *tsfont.Face {
 	if t.bitmapFace == nil {
 		t.bitmapFace = tsfont.NewFace(t.face.Font)
 	}
@@ -320,7 +377,7 @@ func (t *Typeface) bitmapLaneFace(ppem uint16) *tsfont.Face {
 // faceBitmapGlyph returns the bitmap strike glyph (sbix/CBDT/EBDT) and its font-unit extents for gid at the requested
 // ppem (typesetting's chooseStrike picks the smallest strike >= ppem, else the largest — the same selection as the
 // FreeType host's chooseBitmapStrike). ok=false when the face has no bitmap for the glyph.
-func (t *Typeface) faceBitmapGlyph(gid opentype.GID, ppem uint16) (tsfont.GlyphBitmap, tsfont.GlyphExtents, bool) {
+func (t *faceData) faceBitmapGlyph(gid opentype.GID, ppem uint16) (tsfont.GlyphBitmap, tsfont.GlyphExtents, bool) {
 	if !t.hasBitmaps {
 		return tsfont.GlyphBitmap{}, tsfont.GlyphExtents{}, false
 	}
@@ -340,7 +397,10 @@ func (t *Typeface) faceBitmapGlyph(gid opentype.GID, ppem uint16) (tsfont.GlyphB
 
 // Bounds returns the font-wide bounds at 1pt, computed from the font metrics at a big size (2048) and scaled back down,
 // empty when the face reports no bounds.
-func (t *Typeface) Bounds() geom.Rect {
+func (t *Typeface) Bounds() geom.Rect { return t.load().bounds() }
+
+// bounds is Bounds.
+func (t *faceData) bounds() geom.Rect {
 	t.boundsOnce.Do(func() {
 		if t.face == nil || t.upem <= 0 || t.hhea == nil {
 			return
@@ -356,22 +416,43 @@ func (t *Typeface) Bounds() geom.Rect {
 	return t.boundsVal
 }
 
-// NewTypefaceFromData parses an sfnt font (TTF/OTF/TTC) from data, selecting face index within a collection. It returns
-// an error for unparsable data or an out-of-range index.
+// NewTypefaceFromData makes a typeface from an sfnt font (TTF/OTF/TTC) in data, selecting face index within a
+// collection. It returns an error for data that does not parse or an out-of-range index.
+//
+// The font is checked here and parsed when its glyphs are first needed (see Typeface), out of data, which the typeface
+// keeps and which must not be modified afterwards. The check does not read every table, so a font with the right kind
+// of damage passes it, only to turn out to have no glyphs. LoadError tells.
 func NewTypefaceFromData(data []byte, index int) (*Typeface, error) {
-	lds, err := opentype.NewLoaders(bytes.NewReader(data))
+	info, err := inspectFace(bytes.NewReader(data), index)
 	if err != nil {
-		return nil, fmt.Errorf("font: parse: %w", err)
+		return nil, err
 	}
-	if index < 0 || index >= len(lds) {
-		return nil, fmt.Errorf("font: collection index %d out of range (%d faces)", index, len(lds))
+	return newTypeface(info, func() ([]byte, error) { return data, nil }, index), nil
+}
+
+// errParserPanic is the error for a font go-text's parser panicked over. The parser slices by offsets it has not checked
+// in several tables ('loca' into 'glyf', the layout tables, 'CBLC'), so a damaged font can panic it. A font is parsed
+// wherever its glyphs are first needed, which is no place for a font file to bring an application down from, so whatever
+// runs the parser for a typeface recovers and returns this instead.
+var errParserPanic = errors.New("font: parse: the parser panicked")
+
+// parseFace parses face index of data. It returns an error where inspectFace would have, and for a table the parser
+// panics over, which inspectFace may not have read.
+func parseFace(data []byte, index int) (t *faceData, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			t, err = nil, fmt.Errorf("%w: %v", errParserPanic, r)
+		}
+	}()
+	ld, err := faceLoader(bytes.NewReader(data), index)
+	if err != nil {
+		return nil, err
 	}
-	ld := lds[index]
 	f, err := tsfont.NewFont(ld)
 	if err != nil {
 		return nil, fmt.Errorf("font: parse: %w", err)
 	}
-	t := &Typeface{face: tsfont.NewFace(f), uniqueID: nextTypefaceID(), data: data, collectionIndex: index}
+	t = &faceData{face: tsfont.NewFace(f), data: data, collectionIndex: index}
 
 	// Font-outline format: classified by which outline table is present ('glyf' → TrueType, 'CFF ' → CFF). Only glyf
 	// faces embed as CIDFontType2; everything else falls back to drawing glyphs as paths in the PDF backend.
@@ -420,7 +501,6 @@ func NewTypefaceFromData(data []byte, index int) (*Typeface, error) {
 	if raw, err = ld.RawTable(opentype.MustNewTag("post")); err == nil {
 		if post, _, err2 := tables.ParsePost(raw); err2 == nil {
 			t.post = &post
-			t.fixedPitch = post.IsFixedPitch != 0
 			// post.italicAngle is unexported; read it from the raw table (offset 4, a signed 16.16 Fixed) and floor it
 			// to an int.
 			if len(raw) >= 8 {
@@ -470,18 +550,14 @@ func NewTypefaceFromData(data []byte, index int) (*Typeface, error) {
 
 	if raw, err = ld.RawTable(opentype.MustNewTag("name")); err == nil {
 		if name, _, err2 := tables.ParseName(raw); err2 == nil {
-			// The family name follows the same WWS-aware precedence FaceInfo uses, so FamilyName() and the font
-			// manager's family listing cannot disagree about a face; see familyAndStyleNames.
-			t.familyName, _ = familyAndStyleNames(name, t.os2)
 			t.postScriptName = name.Name(6) // the font's PostScript name
 		}
 	}
-	t.style = computeStyle(t.os2, t.head)
 	return t, nil
 }
 
 // computeStyle derives the Style from OS/2 (weight/width/slant), falling back to head.macStyle. The 0xFFFF sentinel
-// version means the face has no usable OS/2 table (see Typeface.usableOS2), so it takes the macStyle lane.
+// version means the face has no usable OS/2 table (see faceData.usableOS2), so it takes the macStyle lane.
 //
 // fsSelection bit 9 (OBLIQUE) is honored at every version, as both FreeType (sfobjs.c, which maps it to its italic
 // style flag) and Skia (SkFontHost_FreeType.cpp, which maps it to kOblique_Slant) do. The bit was only *defined* in
@@ -517,24 +593,27 @@ func computeStyle(os2 *tables.Os2, head tables.Head) Style {
 }
 
 // FamilyName returns the typeface's family name.
-func (t *Typeface) FamilyName() string { return t.familyName }
+func (t *Typeface) FamilyName() string { return t.info.Family }
 
 // Style returns the typeface's font style.
-func (t *Typeface) Style() Style { return t.style }
+func (t *Typeface) Style() Style { return t.info.Style }
 
 // UnitsPerEm returns the typeface's units-per-em (0 for the empty typeface).
-func (t *Typeface) UnitsPerEm() int { return t.upem }
+func (t *Typeface) UnitsPerEm() int { return t.load().upem }
 
 // IsFixedPitch reports whether the typeface is a fixed-pitch (monospace) font.
-func (t *Typeface) IsFixedPitch() bool { return t.fixedPitch }
+func (t *Typeface) IsFixedPitch() bool { return t.info.FixedPitch }
 
 // CountGlyphs returns the number of glyphs in the typeface.
-func (t *Typeface) CountGlyphs() int { return t.nGlyphs }
+func (t *Typeface) CountGlyphs() int { return t.load().nGlyphs }
 
 // UnicharToGlyph maps a single Unicode code point to a glyph ID, 0 when unmapped. Typeface's contract is thread-safety,
 // so the lookup goes through the read-only Font cmap (safe for concurrent use), not the Face-level lookup, which
 // memoizes into an unsynchronized per-Face cache (go-text documents Faces as NOT safe for concurrent use).
-func (t *Typeface) UnicharToGlyph(unichar int32) uint16 {
+func (t *Typeface) UnicharToGlyph(unichar int32) uint16 { return t.load().unicharToGlyph(unichar) }
+
+// unicharToGlyph is UnicharToGlyph.
+func (t *faceData) unicharToGlyph(unichar int32) uint16 {
 	if t.face == nil || unichar < 0 || unichar > 0x10FFFF {
 		return 0
 	}
@@ -547,9 +626,10 @@ func (t *Typeface) UnicharToGlyph(unichar int32) uint16 {
 
 // UnicharsToGlyphs maps each Unicode code point in unichars to a glyph ID.
 func (t *Typeface) UnicharsToGlyphs(unichars []int32, glyphs []uint16) {
+	face := t.load()
 	n := min(len(unichars), len(glyphs))
 	for i := range n {
-		glyphs[i] = t.UnicharToGlyph(unichars[i])
+		glyphs[i] = face.unicharToGlyph(unichars[i])
 	}
 }
 
@@ -570,6 +650,7 @@ func (t *Typeface) TextToGlyphs(text []byte, encoding TextEncoding, glyphs []uin
 		}
 		return count
 	}
+	face := t.load()
 	i := 0
 	for g := range count {
 		var uni int32
@@ -582,7 +663,7 @@ func (t *Typeface) TextToGlyphs(text []byte, encoding TextEncoding, glyphs []uin
 			uni = int32(binary.LittleEndian.Uint32(text[i:]))
 			i += 4
 		}
-		glyphs[g] = t.UnicharToGlyph(uni)
+		glyphs[g] = face.unicharToGlyph(uni)
 	}
 	return count
 }

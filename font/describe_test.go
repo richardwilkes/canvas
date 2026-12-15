@@ -13,7 +13,9 @@
 package font
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -233,5 +235,53 @@ func TestFaceRunesDataBoundsTheCmapWalk(t *testing.T) {
 	// The bound is far above any real font's coverage, so the unpatched face is unaffected by it.
 	if got := len(FaceRunesData(roboto, 0)); got == 0 || got >= maxCmapEntries {
 		t.Errorf("Roboto covers %d runes, want a nonzero count well below the %d bound", got, maxCmapEntries)
+	}
+}
+
+// TestFixedPitchIsReadFromThePostTable checks the fixed-pitch flag a description and a typeface report against the one
+// go-text parses out of the post table, which is read here without parsing it. None of the test fonts sets the flag, so
+// it is set in a copy of one.
+func TestFixedPitchIsReadFromThePostTable(t *testing.T) {
+	base := readTestFont(t, "Roboto-Regular.ttf")
+	post := func(length int, fixed uint32) []byte {
+		raw := slices.Clone(rawSfntTable(t, base, "post"))
+		binary.BigEndian.PutUint32(raw[postFixedPitchOffset:], fixed)
+		return raw[:min(length, len(raw))]
+	}
+	for _, c := range []struct {
+		name string
+		post []byte // nil for none
+		want bool
+	}{
+		{name: "proportional", post: post(math.MaxInt, 0)},
+		{name: "fixed", post: post(math.MaxInt, 1), want: true},
+		{name: "any nonzero value", post: post(math.MaxInt, 1<<16), want: true},
+		{name: "cut off inside the header", post: post(postHeaderLength-1, 1)},
+		{name: "cut off before the flag", post: post(postFixedPitchOffset, 1)},
+		{name: "no table"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			data := sfntWithTables(t, base, map[string][]byte{"post": c.post})
+			info, err := DescribeFaceData(data, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.FixedPitch != c.want {
+				t.Errorf("described as fixed-pitch: %v, want %v", info.FixedPitch, c.want)
+			}
+			tf, err := NewTypefaceFromData(data, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tf.IsFixedPitch() != c.want {
+				t.Errorf("IsFixedPitch = %v, want %v", tf.IsFixedPitch(), c.want)
+			}
+			if parsed := tf.load().post; (parsed != nil && parsed.IsFixedPitch != 0) != c.want {
+				t.Errorf("go-text's post table is %+v, want fixed-pitch %v", parsed, c.want)
+			}
+			if fixed := tf.GetAdvancedMetrics().Style&StyleFixedPitch != 0; fixed != c.want {
+				t.Errorf("the advanced metrics' fixed-pitch style is %v, want %v", fixed, c.want)
+			}
+		})
 	}
 }

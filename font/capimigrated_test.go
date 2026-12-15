@@ -63,7 +63,7 @@ func TestFontFlagAndHintingRoundTrip(t *testing.T) {
 		// two strikes and charge the cache budget for both. HintingFull is honored, and reaches it as exactly one bit.
 		rec, _ := MakeRecAndEffects(f, nil, &identity, nil)
 		if h == HintingFull {
-			if f.Typeface().hintFont() != nil && rec.Flags&recFlagHinted == 0 {
+			if f.Typeface().load().hintFont() != nil && rec.Flags&recFlagHinted == 0 {
 				t.Errorf("SetHinting(%v) did not mark the scaler rec of a typeface that carries instructions", h)
 			}
 			rec.Flags &^= recFlagHinted

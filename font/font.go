@@ -352,7 +352,7 @@ func GetFontBounds(f *Font) geom.Rect {
 // takes the paint to know, which is not given here: its advances are the hinted ones. Skia's draw_text_positions has
 // the same gap, building its strike from the font alone, and a text blob is positioned before any paint is known.
 func DrawTextPositions(f *Font, glyphs []uint16, origin geom.Point, out []geom.Point) {
-	st := strike{t: f.typeface, size: f.size, scaleX: f.scaleX, skewX: f.skewX, frameWidth: -1}
+	st := strike{typeface: f.typeface, t: f.typeface.load(), size: f.size, scaleX: f.scaleX, skewX: f.skewX, frameWidth: -1}
 	if !shouldDrawAsPath(nil, f) {
 		st.setHinting(f)
 	}

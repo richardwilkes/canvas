@@ -256,12 +256,12 @@ func MakeRecAndEffects(f *Font, paint *ScalerPaint, deviceMatrix *geom.Matrix, p
 	// Only a hinting level that changes pixels enters the rec, and only where it changes them: the others, and a strike
 	// that would not be hinted anyway (see hintedSizeFor), must not be split from strikes that hold the same masks.
 	// The style enters before the lookup, so that the size prepared is the one drawing hints with.
-	if f.hinting == HintingFull && f.typeface.hintFont() != nil {
+	if f.hinting == HintingFull && f.typeface.load().hintFont() != nil {
 		if f.hintingStyle == HintingStyleClearType {
 			rec.Flags |= recFlagClearTypeHinted
 		}
 		single := rec.singleMatrix()
-		if hintedSizeFor(f.typeface, &rec, &single) != nil {
+		if hintedSizeFor(f.typeface.load(), &rec, &single) != nil {
 			rec.Flags |= recFlagHinted
 		} else {
 			rec.Flags &^= recFlagClearTypeHinted
@@ -401,6 +401,7 @@ type ScalerContext struct {
 	pathEffect stroke.PathEffect
 	maskFilter maskfilter.MaskFilter
 	typeface   *Typeface
+	face       *faceData // typeface's parsed font
 	// hinterRef is the prepared size, held weakly (hinter).
 	hinterRef  atomic.Pointer[weak.Pointer[hintedSize]]
 	pending    pendingOutline
@@ -422,9 +423,10 @@ func NewScalerContext(typeface *Typeface, rec ScalerRec, effects ScalerEffects) 
 		preBlend = getMaskPreBlend(rec.TextGamma, rec.LumBits)
 	}
 	single := rec.singleMatrix()
+	face := typeface.load()
 	var hinter *hintedSize
 	if ok {
-		hinter = hinterFor(typeface, &rec, &single)
+		hinter = hinterFor(face, &rec, &single)
 	}
 	var key hintKey
 	if hinter != nil {
@@ -433,6 +435,7 @@ func NewScalerContext(typeface *Typeface, rec ScalerRec, effects ScalerEffects) 
 	c := &ScalerContext{
 		rec:                   rec,
 		typeface:              typeface,
+		face:                  face,
 		hints:                 hinter != nil,
 		hintKey:               key,
 		pathEffect:            effects.PathEffect,
@@ -485,14 +488,14 @@ func (c *ScalerContext) Typeface() *Typeface { return c.typeface }
 
 // mapDesignPoint maps a design-space point (font units, y up) through the single matrix into device space (y down).
 func (c *ScalerContext) mapDesignPoint(x, y float32) geom.Point {
-	upem := float32(c.typeface.upem)
+	upem := float32(c.face.upem)
 	return c.single.MapXY(x/upem, -y/upem)
 }
 
 // generatePath builds the glyph outline in device space (the single matrix applied), contours closed. Returns nil when
 // the glyph has no outline.
 func (c *ScalerContext) generatePath(gid uint16) *path.Path {
-	t := c.typeface
+	t := c.face
 	if t.face == nil || t.upem <= 0 || int(gid) >= t.nGlyphs || c.isSing {
 		return nil
 	}
@@ -526,7 +529,7 @@ type glyphMetrics struct {
 func (c *ScalerContext) generateMetrics(packedID PackedGlyphID) glyphMetrics {
 	var mx glyphMetrics
 	gid := packedID.GlyphID()
-	t := c.typeface
+	t := c.face
 
 	adv := t.faceHAdvance(opentype.GID(gid)) / float32(t.upem)
 	advVec := c.single.MapVector(geom.Pt(adv, 0))
@@ -620,7 +623,7 @@ func (c *ScalerContext) outlineDeviceBounds(packedID PackedGlyphID, gid uint16, 
 	if bounds, hinted := c.hintedBounds(gid); hinted {
 		return c.updateGlyphBoundsIfLCD(format, c.offsetBoundsIfSubpixel(packedID, bounds, c.rec.isSubpixel()))
 	}
-	ext, ok := outlineControlBox(c.typeface, gid)
+	ext, ok := outlineControlBox(c.face, gid)
 	if !ok {
 		return geom.Rect{}
 	}
@@ -633,7 +636,7 @@ func (c *ScalerContext) outlineDeviceBounds(packedID PackedGlyphID, gid uint16, 
 // and for a well-formed face it is the box the 'glyf' header stores and getExtentsFromGlyf hands back, computed from
 // the outline instead so that a face carrying bitmap strikes (which the extents lookup answers from first) can still be
 // asked what its outline measures.
-func outlineControlBox(t *Typeface, gid uint16) (tsfont.GlyphExtents, bool) {
+func outlineControlBox(t *faceData, gid uint16) (tsfont.GlyphExtents, bool) {
 	outline, ok := t.faceGlyphOutline(opentype.GID(gid))
 	if !ok || len(outline.Segments) == 0 {
 		return tsfont.GlyphExtents{}, false
@@ -713,7 +716,7 @@ func (c *ScalerContext) offsetBoundsIfSubpixel(packedID PackedGlyphID, r geom.Re
 func (c *ScalerContext) makeGlyph(packedID PackedGlyphID) *Glyph {
 	g := &Glyph{packedID: packedID}
 	gid := packedID.GlyphID()
-	t := c.typeface
+	t := c.face
 
 	if t.face == nil || t.upem <= 0 || int(gid) >= t.nGlyphs || c.isSing {
 		g.setPath(nil, false)
@@ -1326,7 +1329,7 @@ func (c *ScalerContext) getFontMetrics() Metrics {
 		size = 0
 	}
 	st := strike{
-		t: c.typeface,
+		t: c.face,
 		// computeScale's y already carries the whole matrix's vertical scale, so the pre-scale and pre-skew must not be
 		// applied a second time; they only reach fontMetrics through the degeneracy check anyway.
 		size:       size,

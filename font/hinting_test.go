@@ -119,7 +119,7 @@ func TestHintedContourReconstruction(t *testing.T) {
 		t.Fatal("the test font was not prepared for hinting")
 	}
 	checked := 0
-	for gid := range uint16(f.Typeface().nGlyphs) {
+	for gid := range uint16(f.Typeface().load().nGlyphs) {
 		bounds, ok := ctx.hintedBounds(gid)
 		if !ok {
 			continue
@@ -323,7 +323,7 @@ func testMeasuredBoundsCoverHintedInk(t *testing.T, paint *ScalerPaint, spec *st
 		strike := cache.FindOrCreateStrike(&StrikeSpec{Typeface: f.Typeface(), Rec: rec, Effects: effects})
 		unhinted := loadMigratedTestFont(t, size)
 		checked, moved := 0, 0
-		for gid := range uint16(f.Typeface().nGlyphs) {
+		for gid := range uint16(f.Typeface().load().nGlyphs) {
 			g := strike.PrepareImage(PackGlyphID(gid))
 			if g == nil || g.IsEmpty() {
 				continue
@@ -358,7 +358,7 @@ func TestHintedAdvances(t *testing.T) {
 	tf := f.Typeface()
 	gids := []uint16{tf.UnicharToGlyph('H'), tf.UnicharToGlyph('i'), tf.UnicharToGlyph('m'), tf.UnicharToGlyph(' ')}
 	design := func(gid uint16, ppem float32) float32 {
-		return tf.faceHAdvance(opentype.GID(gid)) / float32(tf.upem) * ppem
+		return tf.load().faceHAdvance(opentype.GID(gid)) / float32(tf.load().upem) * ppem
 	}
 	drawn := func(gid uint16) float32 {
 		rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
@@ -443,13 +443,13 @@ func TestHintedInkWithoutLCDSize(t *testing.T) {
 	f.SetHinting(HintingFull)
 	f.SetEdging(EdgingSubpixelAntiAlias)
 	tf := f.Typeface()
-	if tf.hintFont() == nil {
+	if tf.load().hintFont() == nil {
 		t.Fatal("the test font is not hinted")
 	}
 	// What a control value program that fails for LCD alone leaves.
-	tf.hinting.mu.Lock()
-	tf.hinting.sizes.put(hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetLCD}, nil, maxHintInstances)
-	tf.hinting.mu.Unlock()
+	tf.load().hinting.mu.Lock()
+	tf.load().hinting.sizes.put(hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetLCD}, nil, maxHintInstances)
+	tf.load().hinting.mu.Unlock()
 	gid := tf.UnicharToGlyph('H')
 	want := classicSize(tf, size, tthint.TargetNormal).measuredBox(gid).rect().Offset(3, 4)
 	if ink := HintedInkBounds(f, []uint16{gid}, []geom.Point{{X: 3, Y: 4}}); ink != want || ink.IsEmpty() {
@@ -512,7 +512,7 @@ func TestUnitsPerEmOutOfRangeIsNotHinted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hinted, want := tf.hintFont() != nil, unitsPerEm >= 16 && unitsPerEm <= 16384; hinted != want {
+		if hinted, want := tf.load().hintFont() != nil, unitsPerEm >= 16 && unitsPerEm <= 16384; hinted != want {
 			t.Errorf("units per em %d: hinted %v, want %v", unitsPerEm, hinted, want)
 		}
 	}
@@ -530,7 +530,7 @@ func targetTestTypeface(t *testing.T, prep []byte) *Typeface {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tf.hintFont() == nil {
+	if tf.load().hintFont() == nil {
 		t.Fatal("the test font is not hinted")
 	}
 	return tf
@@ -546,16 +546,16 @@ func targetTestFont(tf *Typeface, size float32) *Font {
 
 // classicSize returns tf prepared for hinting at size for target in HintingStyleClassic, a new Font's style.
 func classicSize(tf *Typeface, size float32, target tthint.Target) *hintedSize {
-	return tf.hintedSize(size, target, tthint.ClearTypeClassic)
+	return tf.load().hintedSize(size, target, tthint.ClearTypeClassic)
 }
 
 // preparedFor reports whether the typeface's cache holds a size prepared for target.
 func preparedFor(tf *Typeface, size float32, target tthint.Target) bool {
 	key := hintKey{ppemBits: math.Float32bits(size), target: target}
-	tf.hinting.mu.Lock()
-	defer tf.hinting.mu.Unlock()
-	_, current := tf.hinting.sizes.current[key]
-	_, previous := tf.hinting.sizes.previous[key]
+	tf.load().hinting.mu.Lock()
+	defer tf.load().hinting.mu.Unlock()
+	_, current := tf.load().hinting.sizes.current[key]
+	_, previous := tf.load().hinting.sizes.previous[key]
 	return current || previous
 }
 
@@ -615,10 +615,10 @@ func TestHintedInkForOtherTargets(t *testing.T) {
 		if gray := classicSize(tf, size, tthint.TargetNormal).measuredBox(b).rect().Offset(3, 4); !containsRect(ink, gray) {
 			t.Errorf("ink %v, want it to hold %v for grayscale", ink, gray)
 		}
-		tf.hinting.mu.Lock()
-		delete(tf.hinting.sizes.current, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
-		delete(tf.hinting.sizes.previous, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
-		tf.hinting.mu.Unlock()
+		tf.load().hinting.mu.Lock()
+		delete(tf.load().hinting.sizes.current, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
+		delete(tf.load().hinting.sizes.previous, hintKey{ppemBits: math.Float32bits(size), target: tthint.TargetNormal})
+		tf.load().hinting.mu.Unlock()
 		if again := HintedInkBounds(f, []uint16{b}, at); again != ink || preparedFor(tf, size, tthint.TargetNormal) {
 			t.Errorf("measuring again gave %v (want %v) and prepared grayscale again: %v", again, ink,
 				preparedFor(tf, size, tthint.TargetNormal))
@@ -721,9 +721,9 @@ func TestScalerContextHoldsItsSizeWeakly(t *testing.T) {
 	rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
 	ctx := NewScalerContext(tf, rec, effects)
 	forget := func() {
-		tf.hinting.mu.Lock()
-		tf.hinting.sizes.current, tf.hinting.sizes.previous, tf.hinting.sizes.weight = nil, nil, 0
-		tf.hinting.mu.Unlock()
+		tf.load().hinting.mu.Lock()
+		tf.load().hinting.sizes.current, tf.load().hinting.sizes.previous, tf.load().hinting.sizes.weight = nil, nil, 0
+		tf.load().hinting.mu.Unlock()
 	}
 	held := ctx.hinter()
 	if held == nil {
@@ -813,10 +813,10 @@ func TestHintedAdvancesFollowTheGlyphsLane(t *testing.T) {
 	f.SetHinting(HintingFull)
 	tf := f.Typeface()
 	// The test font has neither color nor bitmap glyphs, so every glyph stays on the outline lane.
-	tf.hasCOLR, tf.hasBitmaps = true, true
+	tf.load().hasCOLR, tf.load().hasBitmaps = true, true
 	gid := tf.UnicharToGlyph('m')
 	// Fitted for 13 pixels, as the font asks for whole sizes.
-	want := float32(math.Round(float64(tf.faceHAdvance(opentype.GID(gid)) / float32(tf.upem) * 13)))
+	want := float32(math.Round(float64(tf.load().faceHAdvance(opentype.GID(gid)) / float32(tf.load().upem) * 13)))
 	rec, effects := MakeRecAndEffects(f, nil, &identity, nil)
 	strike := NewStrikeCache().FindOrCreateStrike(&StrikeSpec{Typeface: tf, Rec: rec, Effects: effects})
 	var width [1]float32
@@ -827,7 +827,7 @@ func TestHintedAdvancesFollowTheGlyphsLane(t *testing.T) {
 	// Learning the lane takes drawing's metrics, so it is learned once per glyph and size.
 	st, _ := makeCanonicalized(f, nil)
 	key := glyphKey{size: st.hintedSize().key, gid: gid}
-	if outline, ok := tf.hinting.shard(key).outlineLane.get(key, perShardLimit); !ok || !outline {
+	if outline, ok := tf.load().hinting.shard(key).outlineLane.get(key, perShardLimit); !ok || !outline {
 		t.Errorf("'m': lane remembered %v (%v), want the outline lane remembered", outline, ok)
 	}
 }
@@ -842,7 +842,7 @@ func TestStyledMeasuringPreparesOneTarget(t *testing.T) {
 	spec := &stroke.PaintSpec{Style: stroke.PaintStyleStroke, Width: 1, MiterLimit: 4}
 	var bounds [1]geom.Rect
 	GlyphBoundsWithPaint(f, []uint16{f.Typeface().UnicharToGlyph('m')}, spec, bounds[:])
-	h := &f.Typeface().hinting
+	h := &f.Typeface().load().hinting
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for target, want := range map[tthint.Target]bool{tthint.TargetLCD: true, tthint.TargetNormal: false} {
@@ -867,7 +867,7 @@ func TestStyledSubpixelBoundsCoverTheFilterFringe(t *testing.T) {
 			rec, effects := MakeRecAndEffects(f, paint, &identity, nil)
 			strike := NewStrikeCache().FindOrCreateStrike(&StrikeSpec{Typeface: f.Typeface(), Rec: rec, Effects: effects})
 			checked := 0
-			for gid := range uint16(f.Typeface().nGlyphs) {
+			for gid := range uint16(f.Typeface().load().nGlyphs) {
 				g := strike.PrepareImage(PackGlyphID(gid))
 				if g == nil || g.IsEmpty() {
 					continue

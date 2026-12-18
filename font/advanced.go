@@ -97,28 +97,29 @@ const (
 // GetAdvancedMetrics returns the raw sfnt values the PDF backend embeds, or nil for the empty typeface or one with no
 // glyphs. StemV is left zero and CapHeight may be zero; the PDF backend fills in guesses for both.
 func (t *Typeface) GetAdvancedMetrics() *AdvancedMetrics {
-	if t.face == nil || t.nGlyphs <= 0 {
+	face := t.load()
+	if face.face == nil || face.nGlyphs <= 0 {
 		return nil
 	}
 	// SkTypeface::getAdvancedMetrics falls back to the family name for a face with no PostScript name (name ID 6), which
 	// a CFF/OTF may legitimately omit. /FontName and /BaseFont have to name something: without the fallback the PDF
 	// carries a bare six-letter subset tag ("/BaseFont /ABCDEF+") naming no font at all.
-	postScriptName := t.postScriptName
+	postScriptName := face.postScriptName
 	if postScriptName == "" {
-		postScriptName = t.familyName
+		postScriptName = t.FamilyName()
 	}
-	m := &AdvancedMetrics{PostScriptName: postScriptName, ItalicAngle: t.italicAngle}
+	m := &AdvancedMetrics{PostScriptName: postScriptName, ItalicAngle: face.italicAngle}
 
 	switch {
-	case t.hasGlyf:
+	case face.hasGlyf:
 		m.Type = FontTypeTrueType
-	case t.hasCFF:
+	case face.hasCFF:
 		m.Type = FontTypeCFF
 	default:
 		m.Type = FontTypeOther
 	}
 
-	if t.hasFvar {
+	if face.hasFvar {
 		m.Flags |= FontFlagVariable
 	}
 	if !t.CanEmbed() {
@@ -130,14 +131,14 @@ func (t *Typeface) GetAdvancedMetrics() *AdvancedMetrics {
 	// As upstream does, report the alt-data flag only for outline programs, the only candidates for embedding: a
 	// container the sfnt reader accepts that is not a plain sfnt file (WOFF, dfont) does not hold a font program (see
 	// isStandardSfntData).
-	if (m.Type == FontTypeTrueType || m.Type == FontTypeCFF) && !isStandardSfntData(t.data) {
+	if (m.Type == FontTypeTrueType || m.Type == FontTypeCFF) && !isStandardSfntData(face.data) {
 		m.Flags |= FontFlagAltDataFormat
 	}
 
-	if t.fixedPitch {
+	if t.IsFixedPitch() {
 		m.Style |= StyleFixedPitch
 	}
-	if t.style.Slant() != SlantUpright {
+	if t.Style().Slant() != SlantUpright {
 		m.Style |= StyleItalic
 	}
 
@@ -145,45 +146,54 @@ func (t *Typeface) GetAdvancedMetrics() *AdvancedMetrics {
 	// which is what SkTypeface_FreeType::onGetAdvancedMetrics copies): reading hhea directly here instead would emit a
 	// /Ascent and /Descent contradicting the glyphs drawn on the page for any font that sets USE_TYPO_METRICS or whose
 	// hhea reports nothing.
-	m.Ascent, m.Descent, _ = t.verticalMetrics()
+	m.Ascent, m.Descent, _ = face.verticalMetrics()
 	// Following SkTypeface_FreeType::onGetAdvancedMetrics, cap height and the serif/script class come from PCLT when
 	// the font has one. Otherwise cap height is OS/2 sCapHeight (version 2+), or zero for the PDF backend to guess, and
 	// neither class flag is set.
-	if t.hasPCLT {
-		m.CapHeight = t.pcltCapHeight
-		switch serifStyle := t.pcltSerifStyle & pcltSerifStyleMask; {
+	if face.hasPCLT {
+		m.CapHeight = face.pcltCapHeight
+		switch serifStyle := face.pcltSerifStyle & pcltSerifStyleMask; {
 		case serifStyle >= pcltSerifFirst && serifStyle <= pcltSerifLast:
 			m.Style |= StyleSerif
 		case serifStyle >= pcltScriptFirst && serifStyle <= pcltScriptLast:
 			m.Style |= StyleScript
 		}
 	} else {
-		m.CapHeight = t.sCapHgt
+		m.CapHeight = face.sCapHgt
 	}
-	m.BBox = geom.IRectLTRB(int32(t.head.XMin), int32(t.head.YMax), int32(t.head.XMax), int32(t.head.YMin))
+	m.BBox = geom.IRectLTRB(int32(face.head.XMin), int32(face.head.YMax), int32(face.head.XMax), int32(face.head.YMin))
 	return m
 }
 
 // CanEmbed reports whether the OS/2 fsType permits full embedding.
 func (t *Typeface) CanEmbed() bool {
-	return t.fsType&(fsTypeRestrictedLicense|fsTypeBitmapOnly) == 0
+	return t.load().fsType&(fsTypeRestrictedLicense|fsTypeBitmapOnly) == 0
 }
 
 // CanSubset reports whether the OS/2 fsType permits subsetting.
-func (t *Typeface) CanSubset() bool { return t.fsType&fsTypeNoSubsetting == 0 }
+func (t *Typeface) CanSubset() bool { return t.load().fsType&fsTypeNoSubsetting == 0 }
 
-// FontData returns the raw bytes the typeface was parsed from and the collection (TTC) face index within them. For a
-// collection these are the whole container, not this face's font program; use FontProgram for something embeddable. The
-// bytes are the typeface's own storage; callers must not mutate them.
-func (t *Typeface) FontData() (data []byte, collectionIndex int) { return t.data, t.collectionIndex }
+// FontData returns the raw bytes the typeface was parsed from and the collection (TTC) face index within them, or nil and
+// 0 for the empty typeface and for one whose font failed to load (see LoadError). For a collection these are the whole
+// container, not this face's font program; use FontProgram for something embeddable. The bytes are the typeface's own
+// storage; callers must not mutate them.
+func (t *Typeface) FontData() (data []byte, collectionIndex int) {
+	face := t.load()
+	return face.data, face.collectionIndex
+}
 
 // FontProgram returns a standalone sfnt font program for this face, which is what a PDF /FontFile2 must hold. A
 // typeface parsed from a single-face file returns its own bytes, which callers must not mutate. One parsed from a
 // collection returns a freshly assembled font holding just this face's tables, since a 'ttcf' container is not a font
-// program and its glyph IDs resolve against face 0 rather than this face. It returns an error for a malformed
-// collection and for a container that is not a plain sfnt file (WOFF, dfont; see isStandardSfntData).
+// program and its glyph IDs resolve against face 0 rather than this face. It returns an error for a font that failed to
+// load (LoadError), for a malformed collection, and for a container that is not a plain sfnt file (WOFF, dfont; see
+// isStandardSfntData).
 func (t *Typeface) FontProgram() ([]byte, error) {
-	return extractFontProgram(t.data, t.collectionIndex)
+	data, index := t.FontData()
+	if err := t.LoadError(); err != nil {
+		return nil, err
+	}
+	return extractFontProgram(data, index)
 }
 
 // ttcTag is the four-byte 'ttcf' signature that starts a TrueType/OpenType collection file.
@@ -329,19 +339,20 @@ func extractFontProgram(data []byte, index int) ([]byte, error) {
 // the font's cmap maps to that glyph, or 0 when none does. At most maxCmapEntries cmap entries are walked, which no
 // well-formed cmap reaches (see maxCmapEntries).
 func (t *Typeface) GlyphToUnicodeMap() []int32 {
-	buffer := make([]int32, t.nGlyphs)
-	if t.face == nil || t.nGlyphs == 0 {
+	face := t.load()
+	buffer := make([]int32, face.nGlyphs)
+	if face.face == nil || face.nGlyphs == 0 {
 		return buffer
 	}
 	// The typeface is documented thread-safe; iterate the read-only Font cmap (like UnicharToGlyph), not the Face-level
 	// lookup, which memoizes into an unsynchronized per-Face cache.
-	iter := t.face.Cmap.Iter()
+	iter := face.face.Cmap.Iter()
 	for range maxCmapEntries {
 		if !iter.Next() {
 			break
 		}
 		r, gid := iter.Char()
-		if int(gid) >= t.nGlyphs {
+		if int(gid) >= face.nGlyphs {
 			continue
 		}
 		// Use the smallest character that maps to this glyph, matching FreeType's ascending
@@ -357,10 +368,11 @@ func (t *Typeface) GlyphToUnicodeMap() []int32 {
 // (at unitsPerEm), for the PDF backend's per-glyph clip reject. An empty rect is returned for glyphs with no outline
 // (e.g. spaces) and for out-of-range glyphs.
 func (t *Typeface) GlyphDesignBounds(gid uint16) geom.Rect {
-	if t.face == nil || int(gid) >= t.nGlyphs {
+	face := t.load()
+	if face.face == nil || int(gid) >= face.nGlyphs {
 		return geom.Rect{}
 	}
-	ext, ok := t.faceGlyphExtents(opentype.GID(gid))
+	ext, ok := face.faceGlyphExtents(opentype.GID(gid))
 	if !ok || (ext.Width == 0 && ext.Height == 0) {
 		return geom.Rect{}
 	}
@@ -371,8 +383,9 @@ func (t *Typeface) GlyphDesignBounds(gid uint16) geom.Rect {
 // DesignAdvance returns the horizontal advance of gid in font (design) units, the advance the PDF backend reads from a
 // strike sized at unitsPerEm (linear metrics, no hinting). Out-of-range glyphs and the empty typeface return 0.
 func (t *Typeface) DesignAdvance(gid uint16) float32 {
-	if t.face == nil || int(gid) >= t.nGlyphs {
+	face := t.load()
+	if face.face == nil || int(gid) >= face.nGlyphs {
 		return 0
 	}
-	return t.faceHAdvance(opentype.GID(gid))
+	return face.faceHAdvance(opentype.GID(gid))
 }

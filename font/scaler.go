@@ -54,7 +54,8 @@ const canonicalTextSizeForPaths = 64
 // baked in.
 type strike struct {
 	pathEffect    stroke.PathEffect
-	t             *Typeface
+	typeface      *Typeface   // nil for a strike made for nothing but its fontMetrics
+	t             *faceData   // typeface's parsed font
 	lanes         *Strike     // the color/bitmap-lane bounds source, looked up on first use by laneGlyph
 	hinter        *hintedSize // the prepared size, once looked up (hintedSize)
 	size          float32
@@ -75,7 +76,7 @@ type strike struct {
 
 // makeCanonicalized returns the strike to measure with and the strike→source scale to apply to the results.
 func makeCanonicalized(f *Font, paint *stroke.PaintSpec) (st strike, strikeToSourceScale float32) {
-	st = strike{t: f.typeface, size: f.size, scaleX: f.scaleX, skewX: f.skewX, frameWidth: -1}
+	st = strike{typeface: f.typeface, t: f.typeface.load(), size: f.size, scaleX: f.scaleX, skewX: f.skewX, frameWidth: -1}
 	strikeToSourceScale = 1
 	if shouldDrawAsPath(paint, f) {
 		// Measure at the canonical size and scale back; the paint is reset.
@@ -185,7 +186,7 @@ func (st *strike) glyphAdvance(gid uint16) float32 {
 // glyph's lane and bounds across measurements instead of running the scaler again for every glyph of every one.
 func (st *strike) laneGlyph(gid uint16) *Glyph {
 	if st.lanes == nil {
-		spec := StrikeSpec{Typeface: st.t, Rec: st.laneRec()}
+		spec := StrikeSpec{Typeface: st.typeface, Rec: st.laneRec()}
 		st.lanes = spec.FindOrCreateStrike()
 	}
 	var one [1]*Glyph
@@ -195,7 +196,7 @@ func (st *strike) laneGlyph(gid uint16) *Glyph {
 // laneRec is the scaler rec of the strike laneGlyph consults.
 func (st *strike) laneRec() ScalerRec {
 	return ScalerRec{
-		TypefaceID: st.t.UniqueID(),
+		TypefaceID: st.typeface.UniqueID(),
 		TextSize:   st.size,
 		PreScaleX:  st.scaleX,
 		PreSkewX:   st.skewX,
@@ -223,7 +224,7 @@ func (st *strike) glyphBounds(gid uint16) geom.Rect {
 	if t.hasCOLR || t.hasBitmaps {
 		if lane = st.laneGlyph(gid); lane.scalerBits != scalerBitsNone {
 			if mayBeClamped(lane) {
-				mx := NewScalerContext(t, st.laneRec(), ScalerEffects{}).generateMetrics(PackGlyphID(gid))
+				mx := NewScalerContext(st.typeface, st.laneRec(), ScalerEffects{}).generateMetrics(PackGlyphID(gid))
 				return saturateBounds(mx.bounds)
 			}
 			return glyphRect(lane)
@@ -581,7 +582,7 @@ func (st *strike) glyphPath(gid uint16) *path.Path {
 // sbix 'jpg '/'tif ' graphic reaches the outline lane, where GlyphData would resolve no outline and render blank
 // (go-text returns the spec-required fallback outline in GlyphSVG.Outline/GlyphBitmap.Outline, so only the preference
 // order loses it).
-func glyphOutlinePath(t *Typeface, gid uint16, mapPt func(x, y float32) geom.Point) *path.Path {
+func glyphOutlinePath(t *faceData, gid uint16, mapPt func(x, y float32) geom.Point) *path.Path {
 	outline, ok := t.faceGlyphOutline(opentype.GID(gid))
 	if !ok {
 		return nil
@@ -626,7 +627,7 @@ func saturateBounds(r geom.Rect) geom.Rect {
 }
 
 // fontMetrics computes the strike's font metrics for scalable outline fonts: FreeType's table recipe
-// (Typeface.verticalMetrics) for ascent/descent/leading, the head bbox for top/bottom/xMin/xMax, post for underline,
+// (faceData.verticalMetrics) for ascent/descent/leading, the head bbox for top/bottom/xMin/xMax, post for underline,
 // OS/2 for x-height/cap-height/average width/strikeout, synthesizing reasonable values for anything missing.
 func (st *strike) fontMetrics() Metrics {
 	var m Metrics

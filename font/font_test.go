@@ -384,7 +384,7 @@ func TestDegenerateAndEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if noHhea.hhea != nil {
+	if noHhea.load().hhea != nil {
 		t.Fatal("the hhea table survived the strip")
 	}
 	if got := NewFont(noHhea, 100, 1, 0).Metrics(&m); got != 0 || m != (Metrics{Flags: MetricsFlagBoundsInvalid}) {
@@ -676,7 +676,7 @@ func TestUnderlineMetricsFlagsFollowThePostTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if noPost.post != nil {
+	if noPost.load().post != nil {
 		t.Fatal("the post table survived the strip")
 	}
 	var stripped Metrics

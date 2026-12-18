@@ -37,7 +37,10 @@ func (s *StyleSet) Style(index int) (style font.Style, name string) {
 	return s.faces[index].style(), s.faces[index].styleName()
 }
 
-// CreateTypeface returns the index-th face's typeface; nil out of range or when the face no longer loads.
+// CreateTypeface returns the index-th face's typeface; nil out of range or when the face no longer loads. A typeface
+// parses its font only when its glyphs are first needed, so making one for every face of a system's inventory to ask
+// each for its name, style or pitch is cheap. Some damage shows only then: the typeface handed out has no glyphs
+// (font.Typeface.LoadError), and the face is nil from there on.
 func (s *StyleSet) CreateTypeface(index int) *font.Typeface {
 	if index < 0 || index >= len(s.faces) {
 		return nil
@@ -46,7 +49,8 @@ func (s *StyleSet) CreateTypeface(index int) *font.Typeface {
 }
 
 // MatchStyle returns the best CSS3 style match in the set; nil only for the empty set (or when no face in the set
-// loads).
+// loads). If the match turns out to have no glyphs because its font is damaged (see CreateTypeface), matching again gives
+// the next best face.
 func (s *StyleSet) MatchStyle(pattern font.Style) *font.Typeface {
 	var match *font.Typeface
 	selectStyleCSS3(pattern, len(s.faces), func(i int) font.Style { return s.faces[i].style() }, func(i int) bool {

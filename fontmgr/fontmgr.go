@@ -147,9 +147,10 @@ func (f *faceRec) claims(r rune) bool {
 }
 
 // covers reports whether the face's own cmap maps r to a real glyph, reading only the cmap (and OS/2, which selects its
-// encoding) instead of loading the typeface. The character-fallback scans reject most of their candidates, and a loaded
-// typeface is cached, with the whole font file inside it, for the life of the manager, so verifying through typeface()
-// would make one MatchFamilyStyleCharacter call retain a large fraction of the system inventory.
+// encoding) instead of asking the typeface. The character-fallback scans reject most of their candidates, and a typeface
+// asked for a glyph parses its font and keeps it, with the whole font file inside it, for the life of the manager, so
+// verifying through typeface() would make one MatchFamilyStyleCharacter call retain a large fraction of the system
+// inventory.
 //
 // The answer is memoized for the last coverMemoSize distinct runes (see coverMemoSize), since the tiers and BCP-47
 // passes of a fallback scan re-probe the same faces.
@@ -176,12 +177,14 @@ func (f *faceRec) covers(r rune) bool {
 	return val
 }
 
-// typeface loads (and caches) the full typeface for this face; nil if the file no longer parses.
+// typeface makes (and caches) the typeface for this face; nil if the file no longer parses. That costs a few table reads
+// (see font.Typeface): the font itself is parsed, and from then on kept, when something first asks for its glyphs. If it
+// turns out not to load then, the face is nil from there on, so that a match moves on to one that can draw.
 func (f *faceRec) typeface() *font.Typeface {
 	f.tfOnce.Do(func() {
 		var err error
 		if f.path != "" {
-			f.tf, err = font.NewTypefaceFromFile(f.path, f.index)
+			f.tf, err = font.NewTypefaceFromInstalledFile(f.path, f.index)
 		} else {
 			f.tf, err = font.NewTypefaceFromData(f.data, f.index)
 		}
@@ -189,6 +192,9 @@ func (f *faceRec) typeface() *font.Typeface {
 			f.tf = nil
 		}
 	})
+	if f.tf != nil && f.tf.LoadError() != nil {
+		return nil
+	}
 	return f.tf
 }
 
@@ -486,8 +492,9 @@ func (m *Manager) MatchFamily(familyName string) *StyleSet {
 }
 
 // MatchFamilyStyle returns the best style match within the named family, nil when the family is unknown (both the
-// CoreText and fontconfig hosts return null after their family-name check). An empty family name requests the platform
-// default family, as the hosts do for a null familyName.
+// CoreText and fontconfig hosts return null after their family-name check) or none of its faces loads. The match may
+// turn out to have no glyphs: see StyleSet.MatchStyle. An empty family name requests the platform default family, as
+// the hosts do for a null familyName.
 func (m *Manager) MatchFamilyStyle(familyName string, style font.Style) *font.Typeface {
 	fam := m.lookupOrDefault(familyName)
 	if fam == nil {
@@ -646,7 +653,7 @@ func (m *Manager) defaultFamilyTiers(candidates []*faceRec) [][]*faceRec {
 // and U+FFFF segments mapping to .notdef, as Ubuntu's DejaVuSans-ExtraLight does), and no host treats a .notdef mapping
 // as coverage: FreeType's charcode iteration skips glyph-0 entries, so fontconfig charsets never contain them, and the
 // CoreText/DirectWrite cmap lookups yield the missing glyph. So the face's own cmap has the final word, through
-// faceRec's cmap-only probe (covers), and a typeface is loaded only for the candidate about to be returned.
+// faceRec's cmap-only probe (covers), and a typeface is made only for the candidate about to be returned.
 //
 // It also undercounts remapped cmaps (a symbol-encoded face maps 'a' through its U+F061 entry and holds nothing at
 // 'a'), so the filter is faceRec.claims rather than set membership, which would veto such a face before covers is
@@ -670,9 +677,9 @@ func matchCovering(faces []*faceRec, pattern font.Style, r rune, approx bool) *f
 		if !f.covers(r) {
 			return false
 		}
-		// The probe already answered the cmap question; re-asking the loaded typeface costs one lookup and keeps the
-		// contract ("the returned face always maps character through its own cmap") true of the object handed back, not
-		// just of the file it came from.
+		// The probe already answered the cmap question; re-asking the typeface keeps the contract ("the returned face
+		// always maps character through its own cmap") true of the object handed back, not just of the file it came
+		// from. It makes the typeface parse its font, which drawing the character is about to do anyway.
 		tf := f.typeface()
 		if tf == nil || tf.UnicharToGlyph(r) == 0 {
 			return false
@@ -683,8 +690,9 @@ func matchCovering(faces []*faceRec, pattern font.Style, r rune, approx bool) *f
 	return match
 }
 
-// MakeFromData loads a typeface from font data; nil when the data is not a usable font or the collection index is out
-// of range.
+// MakeFromData makes a typeface from font data, which it keeps and which must not be modified afterwards; nil when the
+// data is not a usable font or the collection index is out of range. A damaged font can pass for a usable one until its
+// glyphs are needed, and then has none (see font.NewTypefaceFromData).
 func (m *Manager) MakeFromData(data []byte, index int) *font.Typeface {
 	tf, err := font.NewTypefaceFromData(data, index)
 	if err != nil {

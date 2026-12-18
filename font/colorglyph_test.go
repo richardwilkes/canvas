@@ -118,7 +118,7 @@ func TestMeasuredBoundsCoverColorAndBitmapLanes(t *testing.T) {
 			nonEmpty := 0
 			bounds := make([]geom.Rect, 1)
 			smileyGID := tf.UnicharToGlyph(smiley)
-			for gid := range uint16(tf.nGlyphs) {
+			for gid := range uint16(tf.load().nGlyphs) {
 				g, _ := strike.DigestFor(ActionDirectMaskCPU, PackGlyphID(gid))
 				drawn := g.IRect()
 				want := geom.Rect{}
@@ -155,21 +155,21 @@ func TestFaceColorPaintMalformedCOLR(t *testing.T) {
 	// ParseCOLR fails on a malformed table. Simulate that state (bytes present, parse failed) with a non-COLR face and a
 	// forced hasCOLR flag: the color lanes must report "no color glyph" instead of dereferencing a nil COLR table.
 	tf := loadColorTypeface(t, "Roboto-Regular.ttf")
-	if tf.face.COLR != nil {
+	if tf.load().face.COLR != nil {
 		t.Fatal("Roboto unexpectedly carries a parsed COLR table")
 	}
-	tf.hasCOLR = true
+	tf.load().hasCOLR = true
 	gid := tf.UnicharToGlyph('A')
 	if gid == 0 {
 		t.Fatal("'A' not mapped")
 	}
-	if paint, ok := tf.faceColorPaint(opentype.GID(gid)); ok || paint != nil {
+	if paint, ok := tf.load().faceColorPaint(opentype.GID(gid)); ok || paint != nil {
 		t.Errorf("faceColorPaint = (%v, %v), want (nil, false)", paint, ok)
 	}
-	if layers, ok := tf.faceColorV0Layers(opentype.GID(gid)); ok || layers != nil {
+	if layers, ok := tf.load().faceColorV0Layers(opentype.GID(gid)); ok || layers != nil {
 		t.Errorf("faceColorV0Layers = (%v, %v), want (nil, false)", layers, ok)
 	}
-	if tab := tf.colrTable(); tab != nil {
+	if tab := tf.load().colrTable(); tab != nil {
 		t.Errorf("colrTable = %v, want nil", tab)
 	}
 }
@@ -250,7 +250,7 @@ func TestFaceColorPaintOutOfRangeCOLRv0(t *testing.T) {
 			if err2 != nil {
 				t.Fatal(err2)
 			}
-			if tf.face.COLR == nil {
+			if tf.load().face.COLR == nil {
 				t.Fatal("the patched COLR table no longer parses; the case proves nothing")
 			}
 			gid := tf.UnicharToGlyph(smiley)
@@ -258,21 +258,21 @@ func TestFaceColorPaintOutOfRangeCOLRv0(t *testing.T) {
 				t.Fatal("U+1F600 not mapped")
 			}
 			if c.inRange {
-				if tf.colr0BadGlyphs != nil {
+				if tf.load().colr0BadGlyphs != nil {
 					t.Fatal("an empty layer range was flagged as out of range; the case proves nothing")
 				}
 				// typesetting still reports the glyph as a color glyph, which is the whole problem.
-				if layers, ok := tf.face.COLR.Search(gid); !ok {
+				if layers, ok := tf.load().face.COLR.Search(gid); !ok {
 					t.Fatal("the patched record no longer parses; the case proves nothing")
 				} else if resolved, isV0 := layers.(tables.PaintColrLayersResolved); !isV0 || len(resolved) != 0 {
 					t.Fatalf("COLR.Search returned %T with %d layers, want an empty v0 layer list", layers,
 						len(resolved))
 				}
 			}
-			if paint, ok := tf.faceColorPaint(opentype.GID(gid)); ok || paint != nil {
+			if paint, ok := tf.load().faceColorPaint(opentype.GID(gid)); ok || paint != nil {
 				t.Errorf("faceColorPaint = (%v, %v), want (nil, false)", paint, ok)
 			}
-			if layers, ok := tf.faceColorV0Layers(opentype.GID(gid)); ok || layers != nil {
+			if layers, ok := tf.load().faceColorV0Layers(opentype.GID(gid)); ok || layers != nil {
 				t.Errorf("faceColorV0Layers = (%v, %v), want (nil, false)", layers, ok)
 			}
 			// The whole draw path, which is where the panic would land on untrusted data.
@@ -291,10 +291,10 @@ func TestFaceColorPaintOutOfRangeCOLRv0(t *testing.T) {
 
 	// The unpatched font is unaffected: no record is flagged, and the color lane still answers.
 	tf := loadColorTypeface(t, "colr.ttf")
-	if tf.colr0BadGlyphs != nil {
-		t.Errorf("colr.ttf flagged %d base glyphs; it is well formed", len(tf.colr0BadGlyphs))
+	if tf.load().colr0BadGlyphs != nil {
+		t.Errorf("colr.ttf flagged %d base glyphs; it is well formed", len(tf.load().colr0BadGlyphs))
 	}
-	if _, ok := tf.faceColorV0Layers(opentype.GID(tf.UnicharToGlyph(smiley))); !ok {
+	if _, ok := tf.load().faceColorV0Layers(opentype.GID(tf.UnicharToGlyph(smiley))); !ok {
 		t.Error("the unpatched font lost its COLRv0 layers")
 	}
 }
@@ -531,12 +531,12 @@ func TestUndrawableStrikeIsMeasuredAsAnOutline(t *testing.T) {
 		}
 		withStrike := func(graphic string, raw []byte) *Typeface {
 			t.Helper()
-			strike := synthSbixTable(outlineOnly.nGlyphs, int(gid), 64, graphic, raw)
+			strike := synthSbixTable(outlineOnly.load().nGlyphs, int(gid), 64, graphic, raw)
 			tf, err2 := NewTypefaceFromData(sfntWithTables(t, data, map[string][]byte{"sbix": strike}), 0)
 			if err2 != nil {
 				t.Fatal(err2)
 			}
-			if !tf.hasBitmaps {
+			if !tf.load().hasBitmaps {
 				t.Fatalf("the synthetic %q strike was not recognized", graphic)
 			}
 			return tf
@@ -555,7 +555,7 @@ func TestUndrawableStrikeIsMeasuredAsAnOutline(t *testing.T) {
 
 		tf := withStrike("jpg ", jpg.Bytes())
 		// The strike is readable — it is only undrawable — so the extents lookup really does answer from it.
-		bm, ext, ok := tf.faceBitmapGlyph(opentype.GID(gid), 64)
+		bm, ext, ok := tf.load().faceBitmapGlyph(opentype.GID(gid), 64)
 		if !ok || bm.Format != tsfont.JPG {
 			t.Fatalf("strike glyph = (format %v, ok %v), want a readable JPG", bm.Format, ok)
 		}
@@ -604,7 +604,7 @@ func TestUndrawableStrikeIsMeasuredAsAnOutline(t *testing.T) {
 		if gid == 0 {
 			t.Fatal("U+1F600 not mapped")
 		}
-		bm, ext, ok := tf.faceBitmapGlyph(opentype.GID(gid), 64)
+		bm, ext, ok := tf.load().faceBitmapGlyph(opentype.GID(gid), 64)
 		if !ok || bm.Format != tsfont.BlackAndWhite {
 			t.Fatalf("strike glyph = (format %v, ok %v), want a readable black-and-white strike", bm.Format, ok)
 		}
@@ -646,12 +646,12 @@ func TestOutlineOfFaceWithStrikesIsMeasuredAsAnOutline(t *testing.T) {
 		t.Fatal(err)
 	}
 	gid := outlineOnly.UnicharToGlyph('H')
-	strike := synthSbixTable(outlineOnly.nGlyphs, int(gid), 64, "jpg ", jpg.Bytes())
+	strike := synthSbixTable(outlineOnly.load().nGlyphs, int(gid), 64, "jpg ", jpg.Bytes())
 	withStrike, err := NewTypefaceFromData(sfntWithTables(t, data, map[string][]byte{"sbix": strike}), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ext, ok := withStrike.faceGlyphExtents(opentype.GID(gid)); !ok || ext.Width == 0 {
+	if ext, ok := withStrike.load().faceGlyphExtents(opentype.GID(gid)); !ok || ext.Width == 0 {
 		t.Fatal("the strike reports no extents; the case proves nothing")
 	}
 	bounds := func(tf *Typeface) geom.Rect {
@@ -681,7 +681,7 @@ func TestFaceWithStrikesIsMeasuredPastInt16(t *testing.T) {
 		t.Fatal(err)
 	}
 	gid := outlineOnly.UnicharToGlyph('H')
-	strike := synthSbixTable(outlineOnly.nGlyphs, int(gid), 64, "jpg ", []byte{0})
+	strike := synthSbixTable(outlineOnly.load().nGlyphs, int(gid), 64, "jpg ", []byte{0})
 	withStrike, err := NewTypefaceFromData(sfntWithTables(t, data, map[string][]byte{"sbix": strike}), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -771,7 +771,7 @@ func TestBitmapGlyphImageNativeSize(t *testing.T) {
 	if gid == 0 {
 		t.Fatal("U+1F600 not mapped")
 	}
-	bm, _, ok := tf.faceBitmapGlyph(opentype.GID(gid), 64)
+	bm, _, ok := tf.load().faceBitmapGlyph(opentype.GID(gid), 64)
 	if !ok {
 		t.Fatal("no strike bitmap")
 	}
@@ -1193,12 +1193,12 @@ func TestCOLRv0LayerIsItselfAColorGlyph(t *testing.T) {
 	// The hazard itself: go-text's preference-ordered lookup answers with this glyph's COLR entry rather than its
 	// outline, so glyphOutlinePath must go through the raw accessor to find anything to fill. The mapping is
 	// mapDesignPoint for size 50 at upem 1000 with an identity device matrix.
-	if _, isOutline := tf.face.GlyphData(opentype.GID(colorLayerGID)).(tsfont.GlyphOutline); isOutline {
+	if _, isOutline := tf.load().face.GlyphData(opentype.GID(colorLayerGID)).(tsfont.GlyphOutline); isOutline {
 		t.Fatalf("gid %d resolves an outline through GlyphData; it no longer exercises the preference order",
 			colorLayerGID)
 	}
 	mapPt := func(x, y float32) geom.Point { return geom.Pt(x/1000*50, -y/1000*50) }
-	raw := glyphOutlinePath(tf, colorLayerGID, mapPt)
+	raw := glyphOutlinePath(tf.load(), colorLayerGID, mapPt)
 	if raw == nil || raw.Bounds().IsEmpty() {
 		t.Fatalf("gid %d has no raw outline to fill", colorLayerGID)
 	}
@@ -1300,17 +1300,17 @@ func TestBitmapFacePpemDoesNotLeak(t *testing.T) {
 		t.Fatal("design bounds empty")
 	}
 	for _, ppem := range []uint16{16, 64, 128} {
-		if _, _, ok := tf.faceBitmapGlyph(opentype.GID(gid), ppem); !ok {
+		if _, _, ok := tf.load().faceBitmapGlyph(opentype.GID(gid), ppem); !ok {
 			t.Fatalf("no strike bitmap at ppem %d", ppem)
 		}
-		if tf.bitmapFace == nil || tf.bitmapFace == tf.face {
+		if tf.load().bitmapFace == nil || tf.load().bitmapFace == tf.load().face {
 			t.Fatal("the bitmap lane is not using a Face of its own")
 		}
-		if x, y := tf.bitmapFace.Ppem(); x != ppem || y != ppem {
+		if x, y := tf.load().bitmapFace.Ppem(); x != ppem || y != ppem {
 			t.Errorf("ppem %d: the lane's Face rests at (%d, %d), want (%d, %d) so its extents cache survives the call",
 				ppem, x, y, ppem, ppem)
 		}
-		if x, y := tf.face.Ppem(); x != 0 || y != 0 {
+		if x, y := tf.load().face.Ppem(); x != 0 || y != 0 {
 			t.Errorf("ppem %d leaked: Face left at (%d, %d), want (0, 0)", ppem, x, y)
 		}
 		// An extents cache hit returns the stored value; a miss re-derives it, which for an sbix strike means decoding
@@ -1318,7 +1318,7 @@ func TestBitmapFacePpemDoesNotLeak(t *testing.T) {
 		// the lane's Face and on the design-unit one alike.
 		var extents tsfont.GlyphExtents
 		if allocs := testing.AllocsPerRun(20, func() {
-			extents, _ = tf.bitmapFace.GlyphExtents(opentype.GID(gid))
+			extents, _ = tf.load().bitmapFace.GlyphExtents(opentype.GID(gid))
 		}); allocs != 0 {
 			t.Errorf("ppem %d: re-reading the lane's extents allocated %v times per call, want 0", ppem, allocs)
 		}
@@ -1326,7 +1326,7 @@ func TestBitmapFacePpemDoesNotLeak(t *testing.T) {
 			t.Errorf("ppem %d: the lane reported empty extents", ppem)
 		}
 		if allocs := testing.AllocsPerRun(20, func() {
-			extents, _ = tf.face.GlyphExtents(opentype.GID(gid))
+			extents, _ = tf.load().face.GlyphExtents(opentype.GID(gid))
 		}); allocs != 0 {
 			t.Errorf("ppem %d: re-reading the design-unit extents allocated %v times per call, want 0", ppem, allocs)
 		}
@@ -1336,12 +1336,12 @@ func TestBitmapFacePpemDoesNotLeak(t *testing.T) {
 	}
 
 	// letterTop (x-height/cap-height synthesis) reads the same extents; it too must stay ppem-independent.
-	st := &strike{t: tf, size: 100, scaleX: 1, frameWidth: -1}
+	st := &strike{typeface: tf, t: tf.load(), size: 100, scaleX: 1, frameWidth: -1}
 	baseTop, ok := st.letterTop(rune(smiley), 1)
 	if !ok {
 		t.Fatal("letterTop missing")
 	}
-	tf.faceBitmapGlyph(opentype.GID(gid), 16)
+	tf.load().faceBitmapGlyph(opentype.GID(gid), 16)
 	if got, _ := st.letterTop(rune(smiley), 1); got != baseTop {
 		t.Errorf("letterTop leaked after ppem 16: %v, want %v", got, baseTop)
 	}

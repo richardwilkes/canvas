@@ -13,6 +13,7 @@
 package font
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io/fs"
@@ -202,8 +203,9 @@ func TestTypefaceParsesOnceConcurrently(t *testing.T) {
 // font that parses would lose the font. What parseFace takes is go-text's to decide, so this is also what notices a
 // new version of it deciding differently.
 //
-// The exception is a font go-text panics over in a table the check does not read. The typeface can then be made, and
-// has no glyphs, and LoadError says why.
+// The exception is a font go-text panics over in a table the check does not read, or over a field of one it does read
+// that only steers such a table, as head's indexToLocFormat steers loca. The typeface can then be made, and has no
+// glyphs, and LoadError says why.
 func TestTypefaceIsRefusedWhenItsFontWouldNotParse(t *testing.T) {
 	refused := make(map[string]int) // by the table damaged
 	accepted := make(map[string]int)
@@ -289,10 +291,41 @@ func TestTypefaceIsRefusedWhenItsFontWouldNotParse(t *testing.T) {
 	if panicked["glyf"] == 0 {
 		t.Error("no damage to 'glyf' panicked the parser, so nothing checked what the typeface is then")
 	}
-	for _, tag := range []string{"head", "cmap", "CPAL"} {
+	// Not head or maxp: their indexToLocFormat and numGlyphs steer the parse of loca and glyf, which the check leaves
+	// alone, so a long-loca font whose head says short loca gets past it and panics the parser.
+	for _, tag := range []string{"cmap", "CPAL"} {
 		if panicked[tag] != 0 {
 			t.Errorf("%d fonts with a damaged %q got past the check, which reads that table", panicked[tag], tag)
 		}
 	}
 	t.Logf("refused %v, accepted %v, panicked over %v", refused, accepted, panicked)
+}
+
+// TestStrikeCacheLoadsTheFontOutsideItsLock checks that the first use of a typeface through a strike cache, as a
+// StrikeSpec built by hand makes it, reads and parses the font without the cache's lock held: every other strike lookup
+// waits on that lock.
+func TestStrikeCacheLoadsTheFontOutsideItsLock(t *testing.T) {
+	data := readTestFont(t, "Roboto-Regular.ttf")
+	info, err := inspectFace(bytes.NewReader(data), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewStrikeCache()
+	read := false
+	tf := newTypeface(info, func() ([]byte, error) {
+		read = true
+		if !cache.mu.TryLock() {
+			t.Error("the font was read with the strike cache locked")
+		} else {
+			cache.mu.Unlock()
+		}
+		return data, nil
+	}, 0)
+	spec := StrikeSpec{Typeface: tf, Rec: ScalerRec{
+		TypefaceID: tf.UniqueID(), TextSize: 12, PreScaleX: 1, Post2x2: [4]float32{1, 0, 0, 1}, FrameWidth: -1,
+		Format: MaskA8,
+	}}
+	if cache.FindOrCreateStrike(&spec) == nil || !read {
+		t.Fatal("the strike was made without reading the font")
+	}
 }

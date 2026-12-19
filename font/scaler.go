@@ -632,7 +632,7 @@ func saturateBounds(r geom.Rect) geom.Rect {
 func (st *strike) fontMetrics() Metrics {
 	var m Metrics
 	t := st.t
-	if t == nil || t.face == nil || t.upem <= 0 || t.hhea == nil {
+	if t.face == nil || t.upem <= 0 || t.hhea == nil {
 		// Top/Bottom/XMin/XMax stay zero here, which is not a bounding box the font reported. Flag that rather than
 		// letting a consumer reserve no room for the empty typeface's (or an hhea-less font's) glyphs.
 		m.Flags |= MetricsFlagBoundsInvalid

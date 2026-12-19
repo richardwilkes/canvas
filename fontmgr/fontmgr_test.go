@@ -1070,6 +1070,11 @@ func TestStyleSetPassesOverAFaceThatStoppedLoading(t *testing.T) {
 	if first == nil || second == nil || set.MatchStyle(font.NormalStyle()) != first {
 		t.Fatal("the match is not the first face to begin with")
 	}
+	// Asked while the file is there, covers keeps its answer, so the match for 'x' below gets past it to the face's
+	// typeface, which is what has to turn the face down. Otherwise covers would, for not finding the file.
+	if !gone.covers('x') {
+		t.Fatal("the first face does not cover 'x' to begin with")
+	}
 	if err := os.Remove(gone.path); err != nil {
 		t.Fatal(err)
 	}
@@ -1147,8 +1152,9 @@ func TestManagerCharacterFallbackLoadsOnlyTheAnswer(t *testing.T) {
 // Without the re-check such a face would set the match to nil or to a typeface with no glyphs, and stop the walk, even
 // though lower-ranked faces genuinely cover the character.
 //
-// The unloadable candidates the other cases use (a face whose file has vanished) are rejected one step earlier, at
-// covers, so they cannot reach this branch.
+// The unloadable candidates the vanished-file cases use are rejected one step earlier, at covers, which cannot find the
+// file, so they do not reach this branch. TestStyleSetPassesOverAFaceThatStoppedLoading does, by having covers answer
+// while the file is still there.
 func TestManagerCharacterFallbackVerifiesTheLoadedFace(t *testing.T) {
 	// The cmap is untouched in both, so the probe answers exactly as it does for the unmodified font. go-text's parse
 	// needs head for the units per em, which is checked when the typeface is made. Glyphs that run past the end of
@@ -1184,20 +1190,34 @@ func testFallbackPastBrokenFace(t *testing.T, data []byte, made bool) {
 		t.Fatalf("the broken face's typeface is %s, or it loads; the case cannot reach the re-check", familyOf(tf))
 	}
 
+	// The broken face is a copy of Roboto with its names intact, so an answer is told apart by the rec that made it,
+	// not by its family name.
+	which := func(tf *font.Typeface, loadable *faceRec) string {
+		switch {
+		case tf == nil:
+			return "nil"
+		case tf == loadable.typeface():
+			return "the loadable face"
+		default:
+			return "the broken face"
+		}
+	}
+
 	// The cross-family scan: the broken face is scored first and its rejection is what lets Roboto answer.
 	roboto := newTestFaceRec(t, "Roboto-Regular.ttf", 0, "en")
 	m := newManager([]*faceRec{newBroken(brokenKey), roboto})
-	if tf := m.MatchFamilyStyleCharacter("", font.NormalStyle(), nil, 'x'); tf == nil || tf.FamilyName() != "Roboto" {
-		t.Errorf("cross-family fallback for 'x' = %s, want Roboto: a candidate that passes the probe but fails to "+
-			"load must not stop the walk", familyOf(tf))
+	if tf := m.MatchFamilyStyleCharacter("", font.NormalStyle(), nil, 'x'); tf == nil || tf != roboto.typeface() {
+		t.Errorf("cross-family fallback for 'x' = %s, want the loadable face: a candidate that passes the probe but "+
+			"fails to load must not stop the walk", which(tf, roboto))
 	}
 	// The BCP-47 pass restricts the candidate set and then walks the same function, so it falls through the same way.
 	brokenTagged := newBroken(brokenKey)
 	brokenTagged.langs = langSetOf(t, "en")
-	m = newManager([]*faceRec{brokenTagged, newTestFaceRec(t, "Roboto-Regular.ttf", 0, "en")})
+	robotoTagged := newTestFaceRec(t, "Roboto-Regular.ttf", 0, "en")
+	m = newManager([]*faceRec{brokenTagged, robotoTagged})
 	if tf := m.MatchFamilyStyleCharacter("", font.NormalStyle(), []string{"en"}, 'x'); tf == nil ||
-		tf.FamilyName() != "Roboto" {
-		t.Errorf("bcp47 [en] for 'x' = %s, want Roboto", familyOf(tf))
+		tf != robotoTagged.typeface() {
+		t.Errorf("bcp47 [en] for 'x' = %s, want the loadable face", which(tf, robotoTagged))
 	}
 	// And the named-family pass, which walks matchCovering over one family's faces with the table-read style rather
 	// than the footprint one. The loadable face is the only thing that can answer, so a nil here is the whole failure.
@@ -1205,7 +1225,7 @@ func testFallbackPastBrokenFace(t *testing.T, data []byte, made bool) {
 	m = newManager([]*faceRec{newBroken(loadable.key), loadable})
 	tf := m.MatchFamilyStyleCharacter("Roboto", font.NormalStyle(), nil, 'x')
 	if tf == nil || tf != loadable.typeface() {
-		t.Errorf("named-family fallback for 'x' = %s, want the family's loadable face", familyOf(tf))
+		t.Errorf("named-family fallback for 'x' = %s, want the family's loadable face", which(tf, loadable))
 	}
 	// Falling through never invents coverage: with the unloadable face the only candidate, the answer is still nil.
 	m = newManager([]*faceRec{newBroken(brokenKey)})

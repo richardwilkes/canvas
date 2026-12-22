@@ -427,8 +427,8 @@ func renderCOLRv1WithLayerBudget(t *testing.T, tf *Typeface, ch rune, budget int
 	canvas.layerBudget = budget
 	w := &colrV1Walker{
 		c:       c,
-		t:       c.typeface,
-		colr:    c.typeface.colrTable(),
+		t:       c.face,
+		colr:    c.face.colrTable(),
 		canvas:  canvas,
 		visited: make(map[uint16]bool),
 	}
@@ -486,7 +486,7 @@ func TestCOLRv1UnpaintableLayerSkipsOnlyThatLayer(t *testing.T) {
 	fg := colorcore.ARGB(0x80, 0xFF, 0x40, 0x20)
 	newWalker := func(cv *colrV1Canvas, colr *tables.COLR1) *colrV1Walker {
 		return &colrV1Walker{
-			c: &ScalerContext{rec: ScalerRec{ForegroundColor: fg}}, t: &Typeface{},
+			c: &ScalerContext{rec: ScalerRec{ForegroundColor: fg}}, t: &faceData{},
 			colr: colr, canvas: cv, visited: map[uint16]bool{},
 		}
 	}
@@ -544,7 +544,7 @@ func TestCOLRv1UnpaintableLayerSkipsOnlyThatLayer(t *testing.T) {
 	drawnInk := func(paletteIndex uint16) int {
 		pm := raster.NewPixmap(emSide, emSide)
 		w := newWalker(newColrV1Canvas(pm, emSide, emSide, glyphCTM), nil)
-		w.t = tf
+		w.t = tf.load()
 		if !w.traverse(tables.PaintGlyph{
 			GlyphID: gid,
 			Paint:   tables.PaintSolid{PaletteIndex: paletteIndex, Alpha: 1 << 14},
@@ -588,7 +588,7 @@ func TestCOLRv1BoundsAndDrawChargeTheSameGuards(t *testing.T) {
 	}
 	measure := func(paint tables.PaintTable) (geom.Rect, int, bool) {
 		var b geom.Rect
-		w := &colrV1Walker{c: &ScalerContext{}, t: tf, bounds: &b, visited: map[uint16]bool{}}
+		w := &colrV1Walker{c: &ScalerContext{}, t: tf.load(), bounds: &b, visited: map[uint16]bool{}}
 		w.ctm.SetIdentity()
 		ok := w.traverse(paint)
 		return b, w.nodes, ok
@@ -596,7 +596,7 @@ func TestCOLRv1BoundsAndDrawChargeTheSameGuards(t *testing.T) {
 	draw := func(paint tables.PaintTable) (int, bool) {
 		const side = 8
 		cv := newColrV1Canvas(raster.NewPixmap(side, side), side, side, geom.IdentityMatrix())
-		w := &colrV1Walker{c: &ScalerContext{}, t: tf, canvas: cv, visited: map[uint16]bool{}}
+		w := &colrV1Walker{c: &ScalerContext{}, t: tf.load(), canvas: cv, visited: map[uint16]bool{}}
 		ok := w.traverse(paint)
 		return w.nodes, ok
 	}
@@ -653,7 +653,7 @@ func TestCOLRv1RefusedTraversalBlanksTheMask(t *testing.T) {
 			if gid == 0 {
 				t.Fatalf("U+%X not mapped", ch)
 			}
-			if _, _, _, _, ok := colrClipBox(tf.colrTable(), gid); !ok {
+			if _, _, _, _, ok := colrClipBox(tf.load().colrTable(), gid); !ok {
 				t.Fatalf("U+%X has no ClipList box, so the metrics lane walks the graph and refuses with the draw "+
 					"pass; pick a boxed glyph", ch)
 			}
@@ -668,7 +668,7 @@ func TestCOLRv1RefusedTraversalBlanksTheMask(t *testing.T) {
 				allocGlyphImage(g)
 				pm := g.Pixmap()
 				return g, &colrV1Walker{
-					c: c, t: tf, colr: tf.colrTable(), visited: map[uint16]bool{},
+					c: c, t: tf.load(), colr: tf.load().colrTable(), visited: map[uint16]bool{},
 					canvas: newColrV1Canvas(&pm, g.Width, g.Height, c.maskLocalTranslate(g)),
 					nodes:  spentNodes,
 				}
@@ -818,12 +818,12 @@ func TestCOLRv1NullPaintOffsetStaysOnTheOutlineLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	// typesetting still claims the glyph, which is the whole problem.
-	if paint, ok := tf.face.COLR.Search(gid); !ok {
+	if paint, ok := tf.load().face.COLR.Search(gid); !ok {
 		t.Fatal("the patched record no longer parses; the case proves nothing")
 	} else if paint != nil {
 		t.Fatalf("COLR.Search returned %T, want a nil paint", paint)
 	}
-	if paint, ok := tf.faceColorPaint(opentype.GID(gid)); ok || paint != nil {
+	if paint, ok := tf.load().faceColorPaint(opentype.GID(gid)); ok || paint != nil {
 		t.Errorf("faceColorPaint = (%v, %v), want (nil, false)", paint, ok)
 	}
 
@@ -947,7 +947,7 @@ func TestCOLRv1CompositeBudgetDegradesTheNode(t *testing.T) {
 	for _, nesting := range []int{2, 3, colrV1MaxDepth / 2} {
 		cv := newColrV1Canvas(raster.NewPixmap(side, side), side, side, geom.IdentityMatrix())
 		cv.layerBudget = 5 * cv.layerBytes() // enough for two nested composites, one layer short of three
-		w := &colrV1Walker{c: &ScalerContext{}, t: &Typeface{}, canvas: cv, visited: map[uint16]bool{}}
+		w := &colrV1Walker{c: &ScalerContext{}, t: &faceData{}, canvas: cv, visited: map[uint16]bool{}}
 		if !w.traverse(build(nesting)) {
 			t.Errorf("%d nested composites: traverse failed past the layer budget", nesting)
 		}
@@ -1052,7 +1052,7 @@ func TestCOLRv1LayerListRangeGuard(t *testing.T) {
 			// touching the face, so no real typeface is needed.
 			const side = 8
 			cv := newColrV1Canvas(raster.NewPixmap(side, side), side, side, geom.IdentityMatrix())
-			w = &colrV1Walker{c: &ScalerContext{}, t: &Typeface{}, colr: colr, canvas: cv, visited: map[uint16]bool{}}
+			w = &colrV1Walker{c: &ScalerContext{}, t: &faceData{}, colr: colr, canvas: cv, visited: map[uint16]bool{}}
 			if got := w.traverse(c.paint); got != c.want {
 				t.Errorf("draw traverse = %v, want %v", got, c.want)
 			}
@@ -1119,7 +1119,7 @@ func TestCOLRv1NodeBudget(t *testing.T) {
 	// color without touching the face, so no real typeface is needed.
 	const side = 8
 	cv := newColrV1Canvas(raster.NewPixmap(side, side), side, side, geom.IdentityMatrix())
-	w = &colrV1Walker{c: &ScalerContext{}, t: &Typeface{}, colr: colr, canvas: cv, visited: map[uint16]bool{}}
+	w = &colrV1Walker{c: &ScalerContext{}, t: &faceData{}, colr: colr, canvas: cv, visited: map[uint16]bool{}}
 	if w.traverse(root) {
 		t.Error("draw traverse of the fan-out must fail")
 	}
@@ -1149,14 +1149,14 @@ func TestCOLRv1NodeBudgetHeadroom(t *testing.T) {
 	// graphs anyone publishes, from the spec's own generator — must traverse with orders of magnitude to spare. A
 	// bounds-mode walk needs neither a scaler context nor the root transform, so it can be driven per glyph directly.
 	tf := loadCOLRv1Typeface(t)
-	colr := tf.colrTable()
+	colr := tf.load().colrTable()
 	if colr == nil {
 		t.Fatal("the conformance font has no COLR table")
 	}
 	worst, worstGID, walked := 0, 0, 0
 	for gid := range tf.CountGlyphs() {
 		var bounds geom.Rect
-		w := &colrV1Walker{t: tf, colr: colr, bounds: &bounds, visited: map[uint16]bool{}}
+		w := &colrV1Walker{t: tf.load(), colr: colr, bounds: &bounds, visited: map[uint16]bool{}}
 		w.ctm.SetIdentity()
 		if !w.startGlyph(uint16(gid), false) {
 			continue // no v1 paint for this glyph (or a v0 one)

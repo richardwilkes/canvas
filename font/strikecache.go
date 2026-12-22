@@ -68,6 +68,9 @@ func (c *StrikeCache) FindOrCreateStrike(spec *StrikeSpec) *Strike {
 	if !spec.Keyable() {
 		return c.newUncachedStrike(spec)
 	}
+	// The first use of a typeface reads and parses its font, which a spec built by hand can leave to this call. It is
+	// done before the lock, which every other strike lookup waits on.
+	spec.Typeface.load()
 	key := strikeKey{rec: spec.Rec, effects: spec.Effects}
 	c.mu.Lock()
 	s := c.strikes[key]

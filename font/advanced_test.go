@@ -172,9 +172,9 @@ func TestAdvancedMetricsIgnoresSentinelOS2(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCapHeight := unpatched.GetAdvancedMetrics().CapHeight
-	if wantCapHeight == 0 || unpatched.sxHght == 0 {
+	if wantCapHeight == 0 || unpatched.load().sxHght == 0 {
 		t.Fatalf("Roboto must report a nonzero OS/2 cap height (%d) and x-height (%d) for this to mean anything",
-			wantCapHeight, unpatched.sxHght)
+			wantCapHeight, unpatched.load().sxHght)
 	}
 
 	// Version 2 is the first that defines the fields, and it must still be read: only the sentinel is excluded.
@@ -191,9 +191,9 @@ func TestAdvancedMetricsIgnoresSentinelOS2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sentinel.sCapHgt != 0 || sentinel.sxHght != 0 {
+	if sentinel.load().sCapHgt != 0 || sentinel.load().sxHght != 0 {
 		t.Errorf("the sentinel table yielded sCapHeight %d and sxHeight %d, want both unread",
-			sentinel.sCapHgt, sentinel.sxHght)
+			sentinel.load().sCapHgt, sentinel.load().sxHght)
 	}
 	if got := sentinel.GetAdvancedMetrics().CapHeight; got != 0 {
 		t.Errorf("cap height = %d, want 0 (the PDF backend guesses); the real table says %d", got, wantCapHeight)

@@ -57,7 +57,7 @@ func (c *ScalerContext) maskLocalTranslate(g *Glyph) geom.Matrix {
 // renderCOLRv0 fills each layer's device-space outline with its palette color into the glyph's (zeroed) ARGB32 mask.
 // Layers with an out-of-range palette index or no outline are skipped.
 func (c *ScalerContext) renderCOLRv0(g *Glyph) {
-	layers, ok := c.typeface.faceColorV0Layers(opentype.GID(g.packedID.GlyphID()))
+	layers, ok := c.face.faceColorV0Layers(opentype.GID(g.packedID.GlyphID()))
 	if !ok {
 		return
 	}
@@ -65,11 +65,11 @@ func (c *ScalerContext) renderCOLRv0(g *Glyph) {
 	clip := raster.NewRasterClipRect(geom.IRectWH(g.Width, g.Height))
 	translate := c.maskLocalTranslate(g)
 	for _, layer := range layers {
-		color, colorOK := c.typeface.PaletteColor(layer.PaletteIndex, c.rec.ForegroundColor)
+		color, colorOK := c.face.paletteColor(layer.PaletteIndex, c.rec.ForegroundColor)
 		if !colorOK {
 			continue
 		}
-		devPath := glyphOutlinePath(c.typeface, layer.GlyphID, c.mapDesignPoint)
+		devPath := glyphOutlinePath(c.face, layer.GlyphID, c.mapDesignPoint)
 		if devPath == nil {
 			continue
 		}
@@ -86,7 +86,7 @@ func (c *ScalerContext) renderCOLRv0(g *Glyph) {
 // linear-filtered clamp/clamp image shader (a non-AA fill). The transform composes strike-pixel→font-unit placement
 // (typesetting's extents), the single matrix, the sub-pixel offset, and the mask-local translation.
 func (c *ScalerContext) renderBitmap(g *Glyph) {
-	bm, ext, ok := c.typeface.faceBitmapGlyph(opentype.GID(g.packedID.GlyphID()), c.strikePpem)
+	bm, ext, ok := c.face.faceBitmapGlyph(opentype.GID(g.packedID.GlyphID()), c.strikePpem)
 	if !ok || bm.Format != tsfont.PNG {
 		return
 	}
@@ -102,7 +102,7 @@ func (c *ScalerContext) renderBitmap(g *Glyph) {
 
 	// Image pixel (u, v) → font units: (XBearing + u*Width/w, YBearing + v*Height/h) (Height is negative: rows advance
 	// downward), then font units → device through mapDesignPoint's (x/upem, -y/upem) into the single matrix.
-	upem := float32(c.typeface.upem)
+	upem := float32(c.face.upem)
 	var m geom.Matrix
 	m.SetAll(
 		ext.Width/float32(w)/upem, 0, ext.XBearing/upem,

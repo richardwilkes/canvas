@@ -311,7 +311,7 @@ func (h *hintedSize) measuredOutline(gid uint16, outline *tthint.Outline) bool {
 }
 
 // hintFont returns what the typeface offers for hinting, or nil if it cannot be hinted.
-func (t *Typeface) hintFont() *tthint.Font {
+func (t *faceData) hintFont() *tthint.Font {
 	t.hinting.once.Do(func() {
 		if !t.hasGlyf || t.hasFvar {
 			return
@@ -348,12 +348,12 @@ func (t *Typeface) hintFont() *tthint.Font {
 //
 // The programs run outside the lock, so that preparing a new size on one goroutine does not hold up lookups of the
 // sizes already prepared on the others. Two goroutines may then prepare the same new size; the first to finish is kept.
-func (t *Typeface) hintedSize(ppem float32, target tthint.Target, clearType tthint.ClearType) *hintedSize {
+func (t *faceData) hintedSize(ppem float32, target tthint.Target, clearType tthint.ClearType) *hintedSize {
 	return t.preparedSize(hintKey{ppemBits: math.Float32bits(ppem), target: target, clearType: clearType})
 }
 
 // preparedSize is hintedSize for a size's key.
-func (t *Typeface) preparedSize(key hintKey) *hintedSize {
+func (t *faceData) preparedSize(key hintKey) *hintedSize {
 	f := t.hintFont()
 	if f == nil {
 		return nil
@@ -454,7 +454,9 @@ func wrappedSfntTables(data []byte, index int) func(tag string) []byte {
 // scale): under HintingFull, for a TrueType typeface whose instructions are run. Hinting can move ink past the
 // typeface's bounds (GetFontBounds), so a caller that bounds text by those must bound such a font's glyphs by their own
 // measured bounds too.
-func HintsOutlines(f *Font) bool { return f.hinting == HintingFull && f.typeface.hintFont() != nil }
+func HintsOutlines(f *Font) bool {
+	return f.hinting == HintingFull && f.typeface.load().hintFont() != nil
+}
 
 // HintedInkBounds returns the union of the bounds of the ink of those of f's glyphs that are drawn hinted, filled, at
 // the font's size, each offset by its position: empty if there are none. That is their measured bounds and, for
@@ -470,16 +472,16 @@ func HintedInkBounds(f *Font, glyphs []uint16, positions []geom.Point) geom.Rect
 }
 
 // hinterFor returns the prepared size a context hints with, or nil if it draws unhinted outlines.
-func hinterFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hintedSize {
+func hinterFor(face *faceData, rec *ScalerRec, single *geom.Matrix) *hintedSize {
 	if rec.Flags&recFlagHinted == 0 {
 		return nil
 	}
-	return hintedSizeFor(typeface, rec, single)
+	return hintedSizeFor(face, rec, single)
 }
 
 // hintedSizeFor returns the prepared size a rec with the given single matrix would hint with if it asked for hinting,
 // or nil if it cannot be hinted: the strike is not an upright uniform scale, or the typeface is not hinted at the size.
-func hintedSizeFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hintedSize {
+func hintedSizeFor(face *faceData, rec *ScalerRec, single *geom.Matrix) *hintedSize {
 	sx, sy := single.Get(geom.MScaleX), single.Get(geom.MScaleY)
 	if single.Get(geom.MSkewX) != 0 || single.Get(geom.MSkewY) != 0 || sx != sy || !(sy > 0) || single.HasPerspective() {
 		return nil
@@ -498,7 +500,7 @@ func hintedSizeFor(typeface *Typeface, rec *ScalerRec, single *geom.Matrix) *hin
 	if rec.Flags&recFlagClearTypeHinted != 0 {
 		clearType = tthint.ClearTypeEnhanced
 	}
-	return typeface.hintedSize(sy, target, clearType)
+	return face.hintedSize(sy, target, clearType)
 }
 
 var hintOutlinePool = sync.Pool{New: func() any { return new(tthint.Outline) }}
@@ -532,7 +534,7 @@ func (c *ScalerContext) hinter() *hintedSize {
 			return size
 		}
 	}
-	size := c.typeface.preparedSize(c.hintKey)
+	size := c.face.preparedSize(c.hintKey)
 	if size != nil {
 		ref := weak.Make(size)
 		c.hinterRef.Store(&ref)

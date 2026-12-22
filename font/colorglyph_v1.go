@@ -75,7 +75,7 @@ func colrPt(x, y float32) geom.Point { return geom.Pt(x, -y) }
 // space. It is mapDesignPoint as a matrix: the single matrix pre-scaled by 1/upem.
 func (c *ScalerContext) colrV1RootTransform() geom.Matrix {
 	m := c.single
-	upem := float32(c.typeface.upem)
+	upem := float32(c.face.upem)
 	m.PreScale(1/upem, 1/upem)
 	return m
 }
@@ -227,7 +227,7 @@ func (cv *colrV1Canvas) drawPaint(paint *colrV1Paint) {
 // accumulating PaintGlyph outline boxes under ctm).
 type colrV1Walker struct {
 	c       *ScalerContext
-	t       *Typeface
+	t       *faceData
 	colr    *tables.COLR1
 	canvas  *colrV1Canvas   // draw mode
 	bounds  *geom.Rect      // bounds mode
@@ -247,14 +247,14 @@ type colrV1Walker struct {
 // then zaps the glyph), but a ClipList box answers the metrics lane without a traversal, which is the case that reaches
 // here with a non-empty mask.
 func (c *ScalerContext) renderCOLRv1(g *Glyph) {
-	colr := c.typeface.colrTable()
+	colr := c.face.colrTable()
 	if colr == nil {
 		return
 	}
 	pm := g.Pixmap()
 	w := &colrV1Walker{
 		c:       c,
-		t:       c.typeface,
+		t:       c.face,
 		colr:    colr,
 		canvas:  newColrV1Canvas(&pm, g.Width, g.Height, c.maskLocalTranslate(g)),
 		visited: make(map[uint16]bool),
@@ -276,7 +276,7 @@ func (w *colrV1Walker) renderTo(g *Glyph) {
 // bounds pass too) zaps the glyph.
 func (c *ScalerContext) colrV1Bounds(gid uint16) geom.Rect {
 	var bounds geom.Rect
-	colr := c.typeface.colrTable()
+	colr := c.face.colrTable()
 	if colr == nil {
 		return bounds
 	}
@@ -294,7 +294,7 @@ func (c *ScalerContext) colrV1Bounds(gid uint16) geom.Rect {
 			max(pts[0].Y, pts[1].Y, pts[2].Y, pts[3].Y),
 		)
 	}
-	w := &colrV1Walker{c: c, t: c.typeface, colr: colr, bounds: &bounds, visited: make(map[uint16]bool)}
+	w := &colrV1Walker{c: c, t: c.face, colr: colr, bounds: &bounds, visited: make(map[uint16]bool)}
 	w.ctm.SetIdentity()
 	if !w.startGlyph(gid, true) {
 		return geom.Rect{}
@@ -746,7 +746,7 @@ func (w *colrV1Walker) fetchColorStops(stops []tables.ColorStop) ([]float32, []c
 	}
 	sorted := make([]colorStop, len(stops))
 	for i, s := range stops {
-		col, ok := w.t.PaletteColor(s.PaletteIndex, w.c.rec.ForegroundColor)
+		col, ok := w.t.paletteColor(s.PaletteIndex, w.c.rec.ForegroundColor)
 		if !ok {
 			return nil, nil, false
 		}
@@ -835,7 +835,7 @@ func (w *colrV1Walker) configurePaint(paint tables.PaintTable) (colrV1Paint, boo
 // solidPaint handles the solid-color paint format: the palette (or foreground) color with its alpha scaled. ok=false
 // for an out-of-range palette index, which skips the layer (see configurePaint).
 func (w *colrV1Walker) solidPaint(paletteIndex uint16, alpha tables.Fixed214) (colrV1Paint, bool) {
-	col, ok := w.t.PaletteColor(paletteIndex, w.c.rec.ForegroundColor)
+	col, ok := w.t.paletteColor(paletteIndex, w.c.rec.ForegroundColor)
 	if !ok {
 		return colrV1Paint{}, false
 	}

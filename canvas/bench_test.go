@@ -15,6 +15,7 @@ package canvas
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"testing"
 
@@ -127,6 +128,51 @@ func BenchmarkStrokePathAA(b *testing.B) {
 	paint.Join = JoinRound
 	paint.Cap = CapRound
 	p := benchPath(256, 256)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.DrawPath(p, paint)
+	}
+}
+
+// benchLongLines builds wandering lines of the given number of steps in all, 40 to a line, across the given box. The
+// walk is fixed, so the shape is stable across runs.
+func benchLongLines(steps int, w, h float32) *path.Path {
+	p := path.New()
+	state := uint64(0x9E3779B97F4A7C15)
+	next := func() float32 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return float32(state>>40) / (1 << 24)
+	}
+	for made := 0; made < steps; {
+		x, y := next()*w, next()*h
+		dir := float64(next()) * 2 * math.Pi
+		p.MoveTo(x, y)
+		for range min(40, steps-made) {
+			dir += float64(next()-0.5) * 1.2
+			x += float32(math.Cos(dir)) * 6
+			y += float32(math.Sin(dir)) * 6
+			p.LineTo(x, y)
+			made++
+		}
+	}
+	return p
+}
+
+// BenchmarkStrokeLongLinesAA strokes lines of 4000 steps in all, as a map might hold (stroker → banded AA fill of a
+// path of many verbs in a plain color).
+func BenchmarkStrokeLongLinesAA(b *testing.B) {
+	c := benchCanvas(1024, 1024)
+	paint := NewPaint()
+	paint.Color = 0xFF204080
+	paint.AntiAlias = true
+	paint.Style = StyleStroke
+	paint.StrokeWidth = 3
+	paint.Join = JoinRound
+	paint.Cap = CapRound
+	p := benchLongLines(4000, 1024, 1024)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

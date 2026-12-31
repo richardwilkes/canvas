@@ -685,15 +685,24 @@ func (d *draw) drawDevPath(devPath *path.Path, paint *Paint, doFill bool) {
 		// spans too few rows to pay for the overhead. The drawAtlas per-sprite fills opt out (forceRasterPipeline):
 		// per-sprite quads are too small to amortize the band dispatch, and the banding's per-draw scaffolding would
 		// break the atlas lane's zero-allocs-per-sprite discipline.
-		if isBandableShaderBlitter(blitter) && d.rc.IsRect() && !devPath.IsInverseFillType() &&
-			!paint.forceRasterPipeline {
-			clip := d.rc.Bounds()
-			ir := devPath.Bounds().RoundOut()
-			top := max(ir.Top, clip.Top)
-			bottom := min(ir.Bottom, clip.Bottom)
-			if bounds := raster.IRectFillBandBounds(top, bottom, 0); bounds != nil {
-				fillPathShadedParallel(d.dst, devPath, paint, d.ctm, paint.AntiAlias, clip, bounds)
-				return
+		//
+		// A plain color bands under the same gates, but only for a path with so many verbs that its edges, not its
+		// pixels, are what costs (see fillPathSolidParallel).
+		if d.rc.IsRect() && !devPath.IsInverseFillType() && !paint.forceRasterPipeline {
+			shaded := isBandableShaderBlitter(blitter)
+			if shaded || (devPath.CountVerbs() >= solidPathBandMinVerbs && isDeviceBlitter(blitter)) {
+				clip := d.rc.Bounds()
+				ir := devPath.Bounds().RoundOut()
+				top := max(ir.Top, clip.Top)
+				bottom := min(ir.Bottom, clip.Bottom)
+				if bounds := raster.IRectFillBandBounds(top, bottom, 0); bounds != nil {
+					if shaded {
+						fillPathShadedParallel(d.dst, devPath, paint, d.ctm, paint.AntiAlias, clip, bounds)
+					} else {
+						fillPathSolidParallel(devPath, blitter, paint.AntiAlias, clip, bounds)
+					}
+					return
+				}
 			}
 		}
 		if paint.AntiAlias {

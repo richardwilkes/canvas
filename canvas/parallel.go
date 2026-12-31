@@ -12,6 +12,9 @@
 // builds its own blitter because shader blitters carry per-span scratch and cannot be shared across goroutines. Rect
 // and full-device fills band byte-identically to the serial fill (a row's coverage is independent of the other rows);
 // path fills do not (edge accumulation restarts at each band top; see fillPathShadedParallel).
+//
+// A plain color costs little per pixel, so its fill is banded only for a path with a great many segments, where the
+// edges are the bottleneck (see fillPathSolidParallel).
 
 package canvas
 
@@ -155,4 +158,153 @@ func fillPathShadedBand(dst *raster.Pixmap, devPath *path.Path, paint *Paint, ma
 		raster.FillPath(devPath, band, blitter)
 	}
 	recycleBlitter(blitter)
+}
+
+// solidPathBandMinVerbs is the fewest verbs a device-space path may have for its fill in a plain color to be banded.
+// Only the edges of a path with a great many segments, such as the stroke of a long line, make such a fill slow.
+// Shapes with fewer keep the serial fill, and with it the exact bytes.
+const solidPathBandMinVerbs = 2048
+
+// isDeviceBlitter reports whether a blitter is one of chooseBlitter's plain-color lanes. Their only state is the
+// destination pixels, so bands that fill disjoint rows may share one.
+func isDeviceBlitter(b raster.Blitter) bool {
+	switch b.(type) {
+	case *raster.SolidBlitter, *raster.BlendBlitter:
+		return true
+	default:
+		return false
+	}
+}
+
+// fillPathSolidParallel fills devPath through blitter in concurrent row bands: the drawDevPath lane for a plain color
+// and a path of at least solidPathBandMinVerbs verbs. bounds are the band boundaries from raster.IRectFillBandBounds
+// over the clip∩path-bounds rows, and the callers gate the lane as they do fillPathShadedParallel's, so each band is
+// AntiFillPath/FillPath over the band rect. Like that lane, this one is deterministic but not byte-exact against the
+// serial fill. The bands share blitter (see isDeviceBlitter). Each fills a path of its own from splitPathBands rather
+// than devPath, since clipping every segment of so long a path against every band would cost more than the fill.
+func fillPathSolidParallel(devPath *path.Path, blitter raster.Blitter, aa bool, clip geom.IRect, bounds []int32) {
+	parts := make([]*path.Path, len(bounds)-1)
+	for i := range parts {
+		parts[i] = path.Borrow()
+	}
+	splitPathBands(devPath, bounds, parts)
+	var wg sync.WaitGroup
+	for i := 1; i < len(parts); i++ {
+		band := geom.IRectLTRB(clip.Left, bounds[i], clip.Right, bounds[i+1])
+		wg.Add(1)
+		go fillPathSolidBandWorker(&wg, parts[i], blitter, aa, band)
+	}
+	fillPathSolidBand(parts[0], blitter, aa, geom.IRectLTRB(clip.Left, bounds[0], clip.Right, bounds[1]))
+	wg.Wait()
+	for _, part := range parts {
+		path.Recycle(part)
+	}
+}
+
+func fillPathSolidBandWorker(wg *sync.WaitGroup, part *path.Path, blitter raster.Blitter, aa bool, band geom.IRect) {
+	defer wg.Done()
+	fillPathSolidBand(part, blitter, aa, band)
+}
+
+// fillPathSolidBand fills one band's part of a path, restricted to the band.
+func fillPathSolidBand(part *path.Path, blitter raster.Blitter, aa bool, band geom.IRect) {
+	if aa {
+		raster.AntiFillPath(part, band, blitter)
+	} else {
+		raster.FillPath(part, band, blitter)
+	}
+}
+
+// splitPathBands appends to each of parts, which must be empty, the segments of p that come within a row of its band,
+// the rows [bounds[i], bounds[i+1]) for parts[i], so that a fill of the part restricted to the band covers what a fill
+// of p does there. p must be finite and its fill type not inverse.
+//
+// The segments of a contour that a band takes go into one contour of its part, in order, with a line across each gap.
+// A curve stays within the hull of its points, so the segments left out of a gap, which join end to end, all lie a row
+// or more above the band or all a row or more below it. The line across the gap therefore does too, and adds nothing
+// to the band's rows. The edge that closes a contour is a segment like any other.
+func splitPathBands(p *path.Path, bounds []int32, parts []*path.Path) {
+	n := len(parts)
+	for _, part := range parts {
+		part.SetFillType(p.FillType())
+	}
+	// open is the contour of p that each part's last contour holds segments of, and last where that contour ends.
+	open := make([]int, n)
+	last := make([]geom.Point, n)
+	top := float32(bounds[0])
+	perRow := float32(n) / float32(bounds[n]-bounds[0])
+	contour := 0
+	add := func(verb path.Verb, pts *[4]geom.Point, count int, weight float32) {
+		yMin, yMax := pts[0].Y, pts[0].Y
+		for _, pt := range pts[1:count] {
+			yMin = min(yMin, pt.Y)
+			yMax = max(yMax, pt.Y)
+		}
+		// The first band whose rows, with one more below them, reach down past yMin: a guess from bands of equal
+		// height, put right by the loops.
+		first := 0
+		if guess := (yMin - 1 - top) * perRow; guess >= float32(n) {
+			first = n - 1
+		} else if guess > 0 {
+			first = int(guess)
+		}
+		for first > 0 && yMin < float32(bounds[first]+1) {
+			first--
+		}
+		for first < n && yMin >= float32(bounds[first+1]+1) {
+			first++
+		}
+		for i := first; i < n && yMax > float32(bounds[i]-1); i++ {
+			part := parts[i]
+			if open[i] != contour {
+				open[i] = contour
+				part.MoveToPt(pts[0])
+			} else if last[i] != pts[0] {
+				part.LineToPt(pts[0])
+			}
+			switch verb {
+			case path.VerbQuad:
+				part.QuadToPt(pts[1], pts[2])
+			case path.VerbConic:
+				part.ConicToPt(pts[1], pts[2], weight)
+			case path.VerbCubic:
+				part.CubicToPt(pts[1], pts[2], pts[3])
+			default:
+				part.LineToPt(pts[1])
+			}
+			last[i] = pts[count-1]
+		}
+	}
+	var start, at geom.Point
+	closeContour := func() {
+		if at != start {
+			add(path.VerbLine, &[4]geom.Point{at, start}, 2, 1)
+			at = start
+		}
+	}
+	iter := path.NewRawIter(p)
+	for {
+		verb, pts, weight, ok := iter.Next()
+		if !ok {
+			break
+		}
+		switch verb {
+		case path.VerbMove:
+			closeContour()
+			contour++
+			start, at = pts[0], pts[0]
+		case path.VerbLine:
+			add(verb, &pts, 2, weight)
+			at = pts[1]
+		case path.VerbQuad, path.VerbConic:
+			add(verb, &pts, 3, weight)
+			at = pts[2]
+		case path.VerbCubic:
+			add(verb, &pts, 4, weight)
+			at = pts[3]
+		case path.VerbClose:
+			closeContour()
+		}
+	}
+	closeContour()
 }

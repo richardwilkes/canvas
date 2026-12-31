@@ -11,7 +11,8 @@
 // serial fill (band-clipped scan conversion re-derives edges per band), so the locks here are: the parallel machinery
 // is deterministic and equals the same bands filled sequentially; the public path stays within a characterized
 // divergence envelope of the serial fill; and unison's dominant shaded shape (the rrect) happens to reproduce the
-// serial fill exactly.
+// serial fill exactly. The banded plain-color lane is locked the same way, and the split of its path among the bands by
+// what each part holds.
 
 package canvas
 
@@ -19,6 +20,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/richardwilkes/canvas/colorcore"
 	"github.com/richardwilkes/canvas/geom"
 	"github.com/richardwilkes/canvas/path"
 	"github.com/richardwilkes/canvas/raster"
@@ -60,6 +62,29 @@ func bandTestPaths(w, h float32) map[string]*path.Path {
 	}
 	shapes["star"] = star
 	return shapes
+}
+
+// bandTestBlobs builds a path with enough verbs for the banded plain-color lane: a grid of small overlapping shapes
+// made of every kind of segment, every other one left open.
+func bandTestBlobs(w, h float32) *path.Path {
+	const perSide = 24
+	p := path.New()
+	cw, ch := w/perSide, h/perSide
+	for row := range perSide {
+		for col := range perSide {
+			x := (float32(col)+0.13)*cw + float32((row*7+col*3)%5)*0.21
+			y := (float32(row)+0.17)*ch + float32((row*5+col*11)%7)*0.19
+			p.MoveTo(x, y)
+			p.LineTo(x+0.8*cw, y+0.1*ch)
+			p.QuadTo(x+1.1*cw, y+0.5*ch, x+0.7*cw, y+0.8*ch)
+			p.ConicTo(x+0.4*cw, y+1.2*ch, x+0.1*cw, y+0.7*ch, 0.6)
+			p.CubicTo(x-0.3*cw, y+0.5*ch, x+0.4*cw, y+0.4*ch, x+0.05*cw, y+0.2*ch)
+			if (row+col)%2 == 0 {
+				p.Close()
+			}
+		}
+	}
+	return p
 }
 
 // renderPathSerial fills p through the exact production serial lane (one blitter over the raster clip).
@@ -196,7 +221,7 @@ func TestDrawPathShadedBandedWiringAndDeterminism(t *testing.T) {
 		}
 	}
 
-	// A solid paint must stay on the serial lane (the banded parallel lane is scoped to shaded fills).
+	// A solid paint must stay on the serial lane for a path of so few verbs.
 	solid := NewPaint()
 	solid.Color = 0x80336699
 	solid.AntiAlias = true
@@ -205,5 +230,96 @@ func TestDrawPathShadedBandedWiringAndDeterminism(t *testing.T) {
 	pmSolidRef := renderPathSerial(star, solid, w, h, true)
 	if !bytes.Equal(pmSolid.RGBA8888Bytes(), pmSolidRef.RGBA8888Bytes()) {
 		t.Fatal("solid path fill no longer matches the serial lane")
+	}
+}
+
+// TestSplitPathBandsKeepsInside locks what the banded plain-color lane rests on: a point of a band is inside the band's
+// part of a path exactly when it is inside the path, under either fill rule. The bands stop short of the paths at the
+// top and the bottom, and are not all of one height.
+func TestSplitPathBandsKeepsInside(t *testing.T) {
+	const w, h = 256, 256
+	shapes := bandTestPaths(w, h)
+	shapes["blobs"] = bandTestBlobs(w, h)
+	bounds := raster.IRectFillBandBounds(37, 237, 0)
+	if len(bounds) < 4 || bounds[1]-bounds[0] == bounds[3]-bounds[2] {
+		t.Fatalf("expected bands of more than one height, got %v", bounds)
+	}
+	for name, p := range shapes {
+		for _, fill := range []path.FillType{path.FillWinding, path.FillEvenOdd} {
+			p.SetFillType(fill)
+			parts := make([]*path.Path, len(bounds)-1)
+			for i := range parts {
+				parts[i] = path.New()
+			}
+			splitPathBands(p, bounds, parts)
+			for i, part := range parts {
+				for y := float32(bounds[i]) + 0.31; y < float32(bounds[i+1]); y += 2.9 {
+					for x := float32(0.43); x < w; x += 3.7 {
+						if part.Contains(x, y) != p.Contains(x, y) {
+							t.Fatalf("%s fill=%d: band %d disagrees with the path at (%g, %g)", name, fill, i, x, y)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestDrawPathSolidBandedWiring drives the public DrawPath and locks that a path of many verbs in a plain color takes
+// the banded lane: the public bytes equal those of the bands' parts filled one after another through one blitter, so
+// the concurrency adds nothing (run under -race for the data-race check), and those differ from the serial fill.
+func TestDrawPathSolidBandedWiring(t *testing.T) {
+	const w, h = 256, 256
+	p := bandTestBlobs(w, h)
+	if p.CountVerbs() < solidPathBandMinVerbs {
+		t.Fatalf("expected at least %d verbs, got %d", solidPathBandMinVerbs, p.CountVerbs())
+	}
+	ident := geom.IdentityMatrix()
+	clip := geom.IRectWH(w, h)
+	ir := p.Bounds().RoundOut()
+	bounds := raster.IRectFillBandBounds(max(ir.Top, clip.Top), min(ir.Bottom, clip.Bottom), 0)
+	if bounds == nil {
+		t.Fatal("expected bands")
+	}
+	parts := make([]*path.Path, len(bounds)-1)
+	for i := range parts {
+		parts[i] = path.New()
+	}
+	splitPathBands(p, bounds, parts)
+	for _, tc := range []struct {
+		name  string
+		color colorcore.Color
+		mode  raster.BlendMode
+		aa    bool
+		blend bool // takes the BlendBlitter, not the SolidBlitter
+	}{
+		{name: "opaque", color: 0xFF336699, mode: raster.BlendSrcOver, aa: true},
+		{name: "translucent", color: 0x80336699, mode: raster.BlendSrcOver, aa: true},
+		{name: "aliased", color: 0x80336699, mode: raster.BlendSrcOver},
+		{name: "blended", color: 0x80336699, mode: raster.BlendMultiply, aa: true, blend: true},
+	} {
+		paint := NewPaint()
+		paint.Color = tc.color
+		paint.BlendMode = tc.mode
+		paint.AntiAlias = tc.aa
+
+		banded := raster.NewPixmap(w, h)
+		blitter := chooseBlitter(banded, paint, &ident)
+		if _, blend := blitter.(*raster.BlendBlitter); blend != tc.blend {
+			t.Fatalf("%s: unexpected blitter %T", tc.name, blitter)
+		}
+		for i, part := range parts {
+			fillPathSolidBand(part, blitter, tc.aa, geom.IRectLTRB(clip.Left, bounds[i], clip.Right, bounds[i+1]))
+		}
+		recycleBlitter(blitter)
+		if bytes.Equal(banded.RGBA8888Bytes(), renderPathSerial(p, paint, w, h, tc.aa).RGBA8888Bytes()) {
+			t.Fatalf("%s: banded and serial renders are identical; the wiring check below would be vacuous", tc.name)
+		}
+
+		got := raster.NewPixmap(w, h)
+		NewForPixmap(got).DrawPath(p, paint)
+		if !bytes.Equal(got.RGBA8888Bytes(), banded.RGBA8888Bytes()) {
+			t.Fatalf("%s: public DrawPath did not take the banded plain-color lane", tc.name)
+		}
 	}
 }

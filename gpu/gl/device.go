@@ -451,8 +451,12 @@ func imageAsView(ctx *DirectContext, img *imagecore.Image) (SurfaceProxyView, gp
 	}
 
 	pm := img.Pixmap()
-	if pm == nil {
-		// Convert non-N32 images through ReadPixels into N32 premul.
+	if pm == nil || img.AlphaType() == imagecore.AlphaTypeUnpremul {
+		// Convert non-N32 and unpremultiplied images through ReadPixels into N32 premul, unless the context already
+		// holds the converted pixels.
+		if view := findPixelsProxyView(ctx, &key, gpu.ColorTypeRGBA8888); view.IsValid() {
+			return view, gpu.ColorTypeRGBA8888
+		}
 		info := img.Info()
 		info.ColorType = imagecore.ColorTypeRGBA8888
 		info.AlphaType = imagecore.AlphaTypePremul

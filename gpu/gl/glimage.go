@@ -73,8 +73,11 @@ func TextureFromImage(ctx *DirectContext, img *imagecore.Image, mipmapped gpu.Mi
 			return nil
 		}
 	}
-	return newTextureImage(ctx, view, colorType, img.AlphaType(),
-		geom.ISize{Width: img.Width(), Height: img.Height()})
+	alphaType := img.AlphaType()
+	if alphaType == imagecore.AlphaTypeUnpremul {
+		alphaType = imagecore.AlphaTypePremul // The upload premultiplied the pixels.
+	}
+	return newTextureImage(ctx, view, colorType, alphaType, geom.ISize{Width: img.Width(), Height: img.Height()})
 }
 
 // Context returns the direct context the image's texture lives on.

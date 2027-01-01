@@ -41,6 +41,21 @@ func rgbaTestImage(w, h int32) *imagecore.Image {
 	return imagecore.FromPixels(p)
 }
 
+// unpremulTestImage builds rgbaTestImage's pattern as half-transparent unpremul pixels, so a texture that holds them as
+// they are, rather than premultiplied, diverges from the CPU image-shader pipeline in every color channel.
+func unpremulTestImage(w, h int32) *imagecore.Image {
+	info, _ := imagecore.MakeInfo(w, h, imagecore.ColorTypeRGBA8888, imagecore.AlphaTypeUnpremul)
+	p := imagecore.NewPixels(info)
+	for y := int32(0); y < h; y++ {
+		for x := int32(0); x < w; x++ {
+			r := uint32(30 + x*50)
+			g := uint32(20 + y*50)
+			p.Words[y*p.RowElems+x] = r | g<<8 | 0x60<<16 | 0x80<<24
+		}
+	}
+	return imagecore.FromPixels(p)
+}
+
 // alphaTestImage builds a small A8 (alpha-only) image whose coverage varies with x and y.
 func alphaTestImage(w, h int32) *imagecore.Image {
 	info, _ := imagecore.MakeInfo(w, h, imagecore.ColorTypeAlpha8, imagecore.AlphaTypePremul)
@@ -78,6 +93,8 @@ func TestLiveImageShaderSwatches(t *testing.T) {
 			nil)},
 		{name: "clamp-scaled", shader: shaders.NewImage(img, shaders.TileClamp, shaders.TileClamp, nearest,
 			&scale)},
+		{name: "clamp-unpremul", shader: shaders.NewImage(unpremulTestImage(4, 4), shaders.TileClamp,
+			shaders.TileClamp, nearest, nil)},
 	}
 	// A mix of interior ([0,4) texels) and exterior samples that exercise tiling / clamp / decal outside the image, all
 	// landing clearly inside a texel (never on an integer boundary).

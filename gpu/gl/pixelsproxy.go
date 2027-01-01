@@ -21,20 +21,18 @@ import (
 // creating (and keying) it if the context has not seen the key before. The pixels slice is retained until instantiation
 // and must not be modified. Returns an invalid view when the format is unsupported or creation fails.
 func FindOrCreatePixelsProxyView(ctx *DirectContext, key *gpu.UniqueKey, dims geom.ISize, colorType gpu.ColorType, pixels []byte, rowBytes int, label string) SurfaceProxyView {
+	if view := findPixelsProxyView(ctx, key, colorType); view.IsValid() {
+		return view
+	}
 	caps := ctx.GLCaps()
 	format := caps.GetDefaultBackendFormat(colorType, false /* renderable */)
 	if format == 0 {
 		return SurfaceProxyView{}
 	}
-	swizzle := caps.ReadSwizzle(format, colorType)
-
 	proxyProvider := ctx.ProxyProvider()
 	// Registering the key with the context's LUT cache is what eventually unregisters it: nothing else ever invalidates
 	// these keys (see lutproxycache.go).
 	ctx.lutProxyKeys.track(proxyProvider, key)
-	if proxy := proxyProvider.FindOrCreateProxyByUniqueKey(key, UseAllocatorYes); proxy != nil {
-		return MakeSurfaceProxyView(proxy, gpu.OriginTopLeft, swizzle)
-	}
 
 	data := pixels
 	rb := rowBytes
@@ -53,5 +51,22 @@ func FindOrCreatePixelsProxyView(ctx *DirectContext, key *gpu.UniqueKey, dims ge
 		return SurfaceProxyView{}
 	}
 	proxyProvider.AssignUniqueKeyToProxy(key, proxy.AsTextureProxy())
-	return MakeSurfaceProxyView(proxy, gpu.OriginTopLeft, swizzle)
+	return MakeSurfaceProxyView(proxy, gpu.OriginTopLeft, caps.ReadSwizzle(format, colorType))
+}
+
+// findPixelsProxyView returns the view FindOrCreatePixelsProxyView returns for a key the context already holds, and an
+// invalid view for any other, so a caller whose pixels are costly to produce can look before producing them.
+func findPixelsProxyView(ctx *DirectContext, key *gpu.UniqueKey, colorType gpu.ColorType) SurfaceProxyView {
+	caps := ctx.GLCaps()
+	format := caps.GetDefaultBackendFormat(colorType, false /* renderable */)
+	if format == 0 {
+		return SurfaceProxyView{}
+	}
+	proxyProvider := ctx.ProxyProvider()
+	proxy := proxyProvider.FindOrCreateProxyByUniqueKey(key, UseAllocatorYes)
+	if proxy == nil {
+		return SurfaceProxyView{}
+	}
+	ctx.lutProxyKeys.track(proxyProvider, key) // A key that keeps being found stays registered.
+	return MakeSurfaceProxyView(proxy, gpu.OriginTopLeft, caps.ReadSwizzle(format, colorType))
 }

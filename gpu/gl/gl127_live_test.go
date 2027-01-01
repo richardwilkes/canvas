@@ -91,6 +91,7 @@ func TestLiveTextureFromImageReadback(t *testing.T) {
 	}
 
 	checker := newCheckerImage(t) // 4x4 red/white non-uniform pattern (orientation-sensitive)
+	unpremul := unpremulTestImage(4, 4)
 	alphaInfo, _ := imagecore.MakeInfo(4, 4, imagecore.ColorTypeAlpha8, imagecore.AlphaTypePremul)
 	alphaData := make([]byte, 16)
 	for i := range alphaData {
@@ -114,6 +115,14 @@ func TestLiveTextureFromImageReadback(t *testing.T) {
 			img:       checker,
 			info:      rgba8888Premul(4, 4),
 			want:      sourceRGBA(t, checker),
+			colorType: gpu.ColorTypeRGBA8888,
+		},
+		{
+			// The upload premultiplies, so the texture reads back as the source does when read as premul.
+			name:      "rgba-unpremul",
+			img:       unpremul,
+			info:      rgba8888Premul(4, 4),
+			want:      sourceRGBA(t, unpremul),
 			colorType: gpu.ColorTypeRGBA8888,
 		},
 		{

@@ -1,4 +1,4 @@
-// Copyright 2026 Richard Wilkes
+// Copyright 2026-2027 Richard Wilkes
 //
 // Use of this source code is governed by a BSD-style license that can be found in the LICENSE file.
 //

@@ -1,5 +1,5 @@
-/notes.md
-/issues.md
+/notes*.md
+/issues*.md
 /.claude/settings.local.json
 *.test
 *.test.exe
@@ -9,4 +9,3 @@ gltmp/
 # Mesa3D llvmpipe drop-in fetched for the Windows GPU oracle (provisioned in CI, downloaded locally).
 /mesa
 /mesa.7z
-/redundant-tests.md
